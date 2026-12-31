@@ -9,7 +9,7 @@ Connect a device to [PulseBroker](https://mqtt.pulsecoreengineering.com) by decl
 | ESP32 (any with WiFi) | WiFi | Supported. Tested in the PulseMIRA simulator against the live broker; not yet on a real board. |
 | Raspberry Pi Pico W, Pico 2 W | WiFi | Supported. Built and run in the PulseMIRA simulator (no network there); not yet on a real board. |
 | STM32 F4 with a W5500 Ethernet module | Ethernet | Supported. Compiles for the BlackPill F411 and F407 boards; not yet run on a real board. |
-| Node.js | Any | Planned, after the boards. |
+| Node.js 18+ (PCs, servers, gateways) | Any | Supported, in [node](node). Tested against a local Aedes broker; not yet against the live broker. |
 
 Needs: PubSubClient. ESP32 uses the Espressif ESP32 core; Pico W uses the Raspberry Pi Pico core (arduino-pico), with the **W** board selected. STM32 uses STMicroelectronics' STM32 core and also needs the Ethernet and ArduinoBearSSL libraries.
 
@@ -98,6 +98,17 @@ void loop() { pb.loop(); }
 The address comes from DHCP and the MAC address from the chip's unique ID (`mac()` sets your own). TLS uses BearSSL with about 17 KB of buffers; a sketch takes about 105 KB of flash and 31 KB of RAM on an F411. Randomness for TLS comes from the chip's random generator where it has one, mixed with ADC noise and timing; `entropy(fn)` adds a better source, such as a secure element.
 
 More in [examples](examples): **TankLevel**, **PumpCommand** and **DoorEvent**. Each picks the right pins for ESP32, Pico W or STM32 by itself.
+
+## From a computer
+
+The Node.js package, `pulsebroker-client`, has the same calls for your own code, plus a command to test the broker with nothing to set up:
+
+```sh
+npx pulsebroker-client send tank1/level 72 --user pb_xxxxxxxxxxxxxxxx --password 'device-password'
+npx pulsebroker-client listen 'tank1/#' --user pb_xxxxxxxxxxxxxxxx --password 'device-password'
+```
+
+See [node/README.md](node/README.md). Any MQTT client, Mosquitto's included, works with PulseBroker too.
 
 ## What it does for you
 
