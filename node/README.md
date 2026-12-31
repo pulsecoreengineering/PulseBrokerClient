@@ -11,7 +11,7 @@ npx pulsebroker-client send tank1/level 72 --user pb_xxxxxxxxxxxxxxxx --password
 npx pulsebroker-client listen 'tank1/#' --user pb_xxxxxxxxxxxxxxxx --password 'device-password'
 ```
 
-`send` sends one value: a number goes as `{"value":72,"ts":...}`, like a device's reading, and anything else as plain text, such as `send pump1/cmd/pump OFF`. `listen` prints every message on the topics until you press Ctrl+C. The password can come from `PULSEBROKER_PASSWORD` instead. `--help` lists the rest.
+`send` sends one value: a number goes as `{"value":72,"ts":...}`, like a device's reading, and anything else as plain text, such as `send pump1/cmd/pump OFF`. For a device that uses its own field name, `--field level` sends `{"level":72}`, with no JSON to type. `listen` prints every message on the topics until you press Ctrl+C. The password can come from `PULSEBROKER_PASSWORD` instead. `--help` lists the rest.
 
 ## In your own code
 

@@ -208,6 +208,14 @@ test('the CLI sends and listens', async () => {
     assert.equal(JSON.parse(m.text).value, 72);
     await w.end();
 
+    const w2 = watcher(b.url, 'tank/level');
+    await w2.ready;
+    const field = await cli(['send', 'tank/level', '72', '--field', 'level', '--url', b.url, '-u', USER, '-p', PASS]);
+    assert.equal(field.code, 0, field.stderr);
+    assert.match(field.stdout, /Sent \{"level":72\} to tank\/level/);
+    assert.equal((await w2.waitFor((x) => x.topic === 'tank/level')).text, '{"level":72}');
+    await w2.end();
+
     const text = await cli(['send', 'door1/door', 'opened', '--url', b.url, '-u', USER], { PULSEBROKER_PASSWORD: PASS });
     assert.equal(text.code, 0, text.stderr);
 
