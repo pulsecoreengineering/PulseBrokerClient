@@ -16,7 +16,8 @@ Usage:
   pulsebroker-client listen <topic> [<topic>...] --user <username> --password <password>
 
   send     Sends one value. A number goes as {"value":72,"ts":...}, like a device's
-           reading; anything else goes as plain text.
+           reading; anything else goes as plain text. --field level sends
+           {"level":72} instead, for devices that use their own field name.
   listen   Prints every message on the topics until you press Ctrl+C.
            + matches one level and # everything below, as in tank1/#.
 
@@ -26,12 +27,14 @@ Options:
       --host <host>          default mqtt.pulsecoreengineering.com
       --port <port>          default 17513
       --url <url>            another broker, such as mqtt://localhost:1883
+      --field <name>         (send) put the value in this JSON field, e.g. level
       --retain               (send) the broker keeps the value for new listeners
   -h, --help                 this help
   -v, --version              the version
 
 Examples:
   pulsebroker-client send tank1/level 72 -u pb_5111cbd162612de0 -p 'device-password'
+  pulsebroker-client send tank/level 72 --field level -u pb_5111cbd162612de0 -p 'device-password'
   pulsebroker-client send pump1/cmd/pump OFF -u pb_5111cbd162612de0 -p 'device-password'
   pulsebroker-client listen 'tank1/#' -u pb_5111cbd162612de0 -p 'device-password'
 `;
@@ -52,6 +55,7 @@ function parse(argv) {
     else if (a === '--port') out.port = Number(next());
     else if (a === '--url') out.url = next();
     else if (a === '--retain') out.retain = true;
+    else if (a === '--field') out.field = next();
     else if (a.startsWith('-') && a !== '-') throw new Error(`unknown option ${a}`);
     else out._.push(a);
   }
@@ -89,7 +93,11 @@ async function main() {
     if (rest.length !== 2) return fail('send needs a topic and a value: send tank1/level 72');
     const [topic, raw] = rest;
     if (!validTopic(topic)) return fail(`"${topic}" is not a topic you can send to (no +, # or $, no empty levels)`);
-    const value = raw.trim() !== '' && Number.isFinite(Number(raw)) ? Number(raw) : raw;
+    let value = raw.trim() !== '' && Number.isFinite(Number(raw)) ? Number(raw) : raw;
+    if (args.field !== undefined) {
+      if (!/^[A-Za-z0-9_.-]{1,40}$/.test(args.field)) return fail('--field takes a simple name, such as level');
+      value = JSON.stringify({ [args.field]: value });   // {"level":72}: a text message, sent as it is
+    }
     const online = await connectOrGiveUp(pb, () => refused);
     if (!online) process.exit(1);
     const ok = await pb.send(topic, value, { retain: args.retain });
@@ -98,7 +106,7 @@ async function main() {
       process.stderr.write(`Could not send to ${topic}.\n`);
       process.exit(1);
     }
-    process.stdout.write(`Sent ${typeof value === 'number' ? value : JSON.stringify(value)} to ${topic}\n`);
+    process.stdout.write(`Sent ${typeof value === 'number' || args.field !== undefined ? value : JSON.stringify(value)} to ${topic}\n`);
     return;
   }
 
