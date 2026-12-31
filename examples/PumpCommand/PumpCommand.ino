@@ -1,6 +1,6 @@
 // PumpCommand: switch a pump from a PulseBroker automation or an app.
 //
-// Wiring: a relay (or an LED to try it) on GPIO 26.
+// Wiring: a relay (or an LED to try it) on GPIO 26 (ESP32) or GP15 (Pico W).
 // An automation such as "when tank1 level is above 90, send OFF to pump1 pump"
 // switches it off. The portal offers ON and OFF because of options() below.
 
@@ -8,7 +8,11 @@
 
 PulseBrokerClient pb("PASTE_DEVICE_USERNAME", "PASTE_DEVICE_PASSWORD");
 
+#if defined(ARDUINO_ARCH_RP2040)
+const int PUMP_PIN = 15;
+#else
 const int PUMP_PIN = 26;
+#endif
 
 void onPump(const char* value) {
   bool on = strcmp(value, "ON") == 0;
