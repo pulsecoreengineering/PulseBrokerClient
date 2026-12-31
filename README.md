@@ -8,10 +8,10 @@ Connect a device to [PulseBroker](https://mqtt.pulsecoreengineering.com) by decl
 | --- | --- | --- |
 | ESP32 (any with WiFi) | WiFi | Supported. Tested in the PulseMIRA simulator against the live broker; not yet on a real board. |
 | Raspberry Pi Pico W, Pico 2 W | WiFi | Supported. Built and run in the PulseMIRA simulator (no network there); not yet on a real board. |
-| STM32 F4 with a W5500 Ethernet module | Ethernet | In progress. |
+| STM32 F4 with a W5500 Ethernet module | Ethernet | Supported. Compiles for the BlackPill F411 and F407 boards; not yet run on a real board. |
 | Node.js | Any | Planned, after the boards. |
 
-Needs: PubSubClient. ESP32 uses the Espressif ESP32 core; Pico W uses the Raspberry Pi Pico core (arduino-pico), with the **W** board selected.
+Needs: PubSubClient. ESP32 uses the Espressif ESP32 core; Pico W uses the Raspberry Pi Pico core (arduino-pico), with the **W** board selected. STM32 uses STMicroelectronics' STM32 core and also needs the Ethernet and ArduinoBearSSL libraries.
 
 ## ESP32 example
 
@@ -67,7 +67,37 @@ void setup() {
 void loop() { pb.loop(); }
 ```
 
-More in [examples](examples): **TankLevel**, **PumpCommand** and **DoorEvent**. Each picks the right pins for ESP32 or Pico W by itself.
+## STM32 example
+
+A W5500 module on SPI1 (SCK PA5, MISO PA6, MOSI PA7) with its CS on PA4. There is no WiFi; `ethernet()` names the CS pin.
+
+```cpp
+#include <PulseBrokerClient.h>
+
+const int LEVEL_PIN = PA0;    // level sensor (analog)
+const int PUMP_PIN = PB0;     // pump relay
+const int ETH_CS_PIN = PA4;   // W5500 chip select
+
+PulseBrokerClient pb("pb_xxxxxxxxxxxxxxxx", "device-password");
+
+float readLevel() { return analogRead(LEVEL_PIN) * 100.0f / 1023.0f; }   // 10-bit ADC
+void onPump(const char* value) { digitalWrite(PUMP_PIN, strcmp(value, "ON") == 0); }
+
+void setup() {
+  pinMode(PUMP_PIN, OUTPUT);
+  pb.ethernet(ETH_CS_PIN);
+  pb.name("tank1");
+  pb.reading("level", readLevel, 2000).unit("%").range(0, 100);
+  pb.command("pump", onPump).options("ON", "OFF");
+  pb.begin();
+}
+
+void loop() { pb.loop(); }
+```
+
+The address comes from DHCP and the MAC address from the chip's unique ID (`mac()` sets your own). TLS uses BearSSL with about 17 KB of buffers; a sketch takes about 105 KB of flash and 31 KB of RAM on an F411. Randomness for TLS comes from the chip's random generator where it has one, mixed with ADC noise and timing; `entropy(fn)` adds a better source, such as a secure element.
+
+More in [examples](examples): **TankLevel**, **PumpCommand** and **DoorEvent**. Each picks the right pins for ESP32, Pico W or STM32 by itself.
 
 ## What it does for you
 
@@ -84,7 +114,8 @@ Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the va
 
 | Call | What it does |
 | --- | --- |
-| `wifi(ssid, pass)` | Network to join. |
+| `wifi(ssid, pass)` | WiFi network to join (ESP32, Pico W). |
+| `ethernet(csPin)` | Ethernet module's CS pin (STM32). |
 | `name("tank1")` | First part of every topic. Default: the username without `pb_`. |
 | `reading(name, fn, everyMs)` | Publishes `fn()` on a schedule. Add `.unit("%")`, `.range(0, 100)`, `.onChange(0.5)`. |
 | `command(name, handler)` | Runs `handler` for values sent to `<name>/cmd/<command>`. Add `.options("ON", "OFF")`. |
@@ -94,7 +125,7 @@ Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the va
 | `connected()`, `buffered()`, `dropped()`, `configErrors()` | State. |
 | `server(host, port)`, `keepAlive(s)`, `maxRate(n)`, `caCert(pem)` | Another broker, keepalive, send rate, another root certificate. |
 
-More slots: `pbc::Esp32Client<16, 8, 128>` or `pbc::PicoWClient<16, 8, 128>` (readings, commands and listeners, buffered readings). The library allocates nothing itself; the default client uses about 2.5 KB of RAM.
+More slots: `pbc::Esp32Client<16, 8, 128>`, `pbc::PicoWClient<16, 8, 128>` or `pbc::Stm32EthClient<16, 8, 128>` (readings, commands and listeners, buffered readings). The library allocates nothing itself; the default client uses about 2.5 KB of RAM, plus the TLS buffers on STM32.
 
 ## Tests
 

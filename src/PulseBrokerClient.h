@@ -16,6 +16,7 @@
 // More readings, commands or buffer space:
 //   pbc::Esp32Client<16, 8, 128> pb(...);   // ESP32: readings, commands, buffered readings
 //   pbc::PicoWClient<16, 8, 128> pb(...);   // Pico W: the same
+//   pbc::Stm32EthClient<16, 8, 128> pb(...); // STM32 with W5500: the same
 //
 // Copyright (c) 2026 PulseCore Engineering. MIT licence, see LICENSE.
 #ifndef PULSEBROKERCLIENT_H
@@ -29,8 +30,11 @@ typedef pbc::Esp32Client<> PulseBrokerClient;
 #elif defined(ARDUINO_ARCH_RP2040)
 #include "pbc/PicoWTransport.h"
 typedef pbc::PicoWClient<> PulseBrokerClient;
+#elif defined(ARDUINO_ARCH_STM32)
+#include "pbc/Stm32EthTransport.h"
+typedef pbc::Stm32EthClient<> PulseBrokerClient;
 #else
-#error "PulseBrokerClient supports ESP32 and Raspberry Pi Pico W in this version. STM32 is coming next."
+#error "PulseBrokerClient supports ESP32, Raspberry Pi Pico W and STM32 with W5500 Ethernet in this version."
 #endif
 
 #endif
