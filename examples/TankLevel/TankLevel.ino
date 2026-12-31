@@ -1,6 +1,7 @@
 // TankLevel: send a tank's level to PulseBroker every 2 seconds.
 //
-// Wiring: a level sensor (or a potentiometer to try it) on GPIO 34.
+// Wiring: a level sensor (or a potentiometer to try it) on GPIO 34 (ESP32)
+// or GP26 / A0 (Pico W).
 // In the PulseBroker portal, open Devices > Add device and paste the
 // username and password it shows below. The level arrives on tank1/level as
 // {"value":72.5,"ts":...}, ready for automations and dashboards.
@@ -9,8 +10,16 @@
 
 PulseBrokerClient pb("PASTE_DEVICE_USERNAME", "PASTE_DEVICE_PASSWORD");
 
+#if defined(ARDUINO_ARCH_RP2040)
+const int LEVEL_PIN = 26;   // A0
+const float ADC_FULL = 1023.0f;  // the Pico core reads 10 bits by default
+#else
+const int LEVEL_PIN = 34;
+const float ADC_FULL = 4095.0f;
+#endif
+
 float readLevel() {
-  return analogRead(34) * 100.0f / 4095.0f;  // 0 to 100 %
+  return analogRead(LEVEL_PIN) * 100.0f / ADC_FULL;  // 0 to 100 %
 }
 
 void setup() {

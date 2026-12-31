@@ -14,7 +14,8 @@
 // so the portal can offer its readings and commands by name.
 //
 // More readings, commands or buffer space:
-//   pbc::Esp32Client<16, 8, 128> pb(...);   // readings, commands, buffered readings
+//   pbc::Esp32Client<16, 8, 128> pb(...);   // ESP32: readings, commands, buffered readings
+//   pbc::PicoWClient<16, 8, 128> pb(...);   // Pico W: the same
 //
 // Copyright (c) 2026 PulseCore Engineering. MIT licence, see LICENSE.
 #ifndef PULSEBROKERCLIENT_H
@@ -25,8 +26,11 @@
 #if defined(ARDUINO_ARCH_ESP32) || defined(ESP32)
 #include "pbc/Esp32Transport.h"
 typedef pbc::Esp32Client<> PulseBrokerClient;
+#elif defined(ARDUINO_ARCH_RP2040)
+#include "pbc/PicoWTransport.h"
+typedef pbc::PicoWClient<> PulseBrokerClient;
 #else
-#error "PulseBrokerClient supports ESP32 in this version. Pico W and STM32 are coming next."
+#error "PulseBrokerClient supports ESP32 and Raspberry Pi Pico W in this version. STM32 is coming next."
 #endif
 
 #endif

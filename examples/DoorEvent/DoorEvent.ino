@@ -1,6 +1,6 @@
 // DoorEvent: send "opened" and "closed" when a door switch changes.
 //
-// Wiring: a door switch between GPIO 4 and GND.
+// Wiring: a door switch between GPIO 4 (ESP32) or GP14 (Pico W) and GND.
 // Events go to door1/door as plain text, so an automation can match
 // "door1 door is opened" and email you.
 
@@ -8,7 +8,11 @@
 
 PulseBrokerClient pb("PASTE_DEVICE_USERNAME", "PASTE_DEVICE_PASSWORD");
 
+#if defined(ARDUINO_ARCH_RP2040)
+const int DOOR_PIN = 14;
+#else
 const int DOOR_PIN = 4;
+#endif
 int lastDoor = -1;
 
 void setup() {
