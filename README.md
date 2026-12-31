@@ -1,19 +1,64 @@
 # PulseBrokerClient
 
-Connect a device to [PulseBroker](https://mqtt.pulsecoreengineering.com) with a few lines of setup. You declare readings and commands; the library does the rest.
+Connect a device to [PulseBroker](https://mqtt.pulsecoreengineering.com) by declaring its readings and commands. The library handles the network, TLS, reconnecting, topic names, offline buffering and send limits. Made by PulseCore Engineering. MIT licence.
+
+## Supported boards
+
+| Board | Network | Status |
+| --- | --- | --- |
+| ESP32 (any with WiFi) | WiFi | Supported. Tested in the PulseMIRA simulator against the live broker; not yet on a real board. |
+| Raspberry Pi Pico W, Pico 2 W | WiFi | Supported. Built and run in the PulseMIRA simulator (no network there); not yet on a real board. |
+| STM32 F4 with a W5500 Ethernet module | Ethernet | Supported. Compiles for the BlackPill F411 and F407 boards; not yet run on a real board. |
+| Node.js | Any | Planned, after the boards. |
+
+Needs: PubSubClient. ESP32 uses the Espressif ESP32 core; Pico W uses the Raspberry Pi Pico core (arduino-pico), with the **W** board selected. STM32 uses STMicroelectronics' STM32 core and also needs the Ethernet and ArduinoBearSSL libraries.
+
+## ESP32 example
+
+A tank level sensor and a pump relay.
 
 ```cpp
 #include <PulseBrokerClient.h>
 
-PulseBrokerClient pb("pb_xxxxxxxxxxxxxxxx", "device-password");   // from the portal's Add device
+const int LEVEL_PIN = 34;   // level sensor (analog)
+const int PUMP_PIN = 26;    // pump relay
 
-float readLevel() { return analogRead(34) * 100.0f / 4095.0f; }
-void onPump(const char* value) { digitalWrite(26, strcmp(value, "ON") == 0); }
+PulseBrokerClient pb("pb_xxxxxxxxxxxxxxxx", "device-password");   // from Add device in the portal
+
+float readLevel() { return analogRead(LEVEL_PIN) * 100.0f / 4095.0f; }   // 0 to 100 %
+void onPump(const char* value) { digitalWrite(PUMP_PIN, strcmp(value, "ON") == 0); }
 
 void setup() {
-  pinMode(26, OUTPUT);
-  pb.wifi("MyWiFi", "wifi-password");
-  pb.name("tank1");                                          // topics start with tank1/
+  pinMode(PUMP_PIN, OUTPUT);
+  pb.wifi("YOUR_WIFI", "YOUR_WIFI_PASSWORD");
+  pb.name("tank1");                                               // topics start with tank1/
+  pb.reading("level", readLevel, 2000).unit("%").range(0, 100);   // tank1/level every 2 s
+  pb.command("pump", onPump).options("ON", "OFF");                 // listens on tank1/cmd/pump
+  pb.begin();
+}
+
+void loop() { pb.loop(); }
+```
+
+## Pico W example
+
+The same sketch; only the pins and the ADC range change.
+
+```cpp
+#include <PulseBrokerClient.h>
+
+const int LEVEL_PIN = 26;   // GP26 (A0), level sensor
+const int PUMP_PIN = 15;    // GP15, pump relay
+
+PulseBrokerClient pb("pb_xxxxxxxxxxxxxxxx", "device-password");
+
+float readLevel() { return analogRead(LEVEL_PIN) * 100.0f / 1023.0f; }   // 10-bit ADC
+void onPump(const char* value) { digitalWrite(PUMP_PIN, strcmp(value, "ON") == 0); }
+
+void setup() {
+  pinMode(PUMP_PIN, OUTPUT);
+  pb.wifi("YOUR_WIFI", "YOUR_WIFI_PASSWORD");
+  pb.name("tank1");
   pb.reading("level", readLevel, 2000).unit("%").range(0, 100);
   pb.command("pump", onPump).options("ON", "OFF");
   pb.begin();
@@ -22,69 +67,68 @@ void setup() {
 void loop() { pb.loop(); }
 ```
 
-Made by PulseCore Engineering. ESP32 and Raspberry Pi Pico W are supported now; STM32 is next, and a Node.js package with the same calls comes after them.
+## STM32 example
 
-## Boards
+A W5500 module on SPI1 (SCK PA5, MISO PA6, MOSI PA7) with its CS on PA4. There is no WiFi; `ethernet()` names the CS pin.
 
-| Board | Core | Notes |
-| --- | --- | --- |
-| ESP32 (all variants with WiFi) | Espressif ESP32 core 2.x or 3.x | TLS through mbedTLS. |
-| Raspberry Pi Pico W, Pico 2 W | Earle Philhower's Raspberry Pi Pico core (arduino-pico) | Pick the **W** board, not plain Pico, so the WiFi chip is built in. TLS through BearSSL, which checks the certificate's dates, so the device connects only after its clock is set by NTP (a few seconds after WiFi joins). |
+```cpp
+#include <PulseBrokerClient.h>
 
-The same sketch builds on both; only the pin numbers differ.
+const int LEVEL_PIN = PA0;    // level sensor (analog)
+const int PUMP_PIN = PB0;     // pump relay
+const int ETH_CS_PIN = PA4;   // W5500 chip select
+
+PulseBrokerClient pb("pb_xxxxxxxxxxxxxxxx", "device-password");
+
+float readLevel() { return analogRead(LEVEL_PIN) * 100.0f / 1023.0f; }   // 10-bit ADC
+void onPump(const char* value) { digitalWrite(PUMP_PIN, strcmp(value, "ON") == 0); }
+
+void setup() {
+  pinMode(PUMP_PIN, OUTPUT);
+  pb.ethernet(ETH_CS_PIN);
+  pb.name("tank1");
+  pb.reading("level", readLevel, 2000).unit("%").range(0, 100);
+  pb.command("pump", onPump).options("ON", "OFF");
+  pb.begin();
+}
+
+void loop() { pb.loop(); }
+```
+
+The address comes from DHCP and the MAC address from the chip's unique ID (`mac()` sets your own). TLS uses BearSSL with about 17 KB of buffers; a sketch takes about 105 KB of flash and 31 KB of RAM on an F411. Randomness for TLS comes from the chip's random generator where it has one, mixed with ADC noise and timing; `entropy(fn)` adds a better source, such as a secure element.
+
+More in [examples](examples): **TankLevel**, **PumpCommand** and **DoorEvent**. Each picks the right pins for ESP32, Pico W or STM32 by itself.
 
 ## What it does for you
 
-| Chore | How |
-| --- | --- |
-| WiFi | Joins and rejoins the network given to `wifi()`, without blocking `loop()`. |
-| TLS | Trusts Let's Encrypt's root certificates (ISRG Root X1 and X2), bundled in the library, so the broker's certificate renewals never break a device. |
-| Reconnect | Backoff from 1 s up to 60 s with random jitter. A refused login waits at least 30 s. |
-| Topics | `tank1/level` for readings, `tank1/cmd/pump` for commands. PulseBroker keeps each account's topics apart by itself. |
-| Name checks | Names with `+`, `#`, `$`, `/` or nothing in them are refused in setup, because the broker closes the connection of a device that publishes where it may not. |
-| Online status | A last will marks `tank1/status` as `offline` (retained) when the device drops; `online` is sent on connect. |
-| Offline buffer | Readings taken while offline wait in a fixed ring (64 by default) and go out oldest first after reconnecting. When it is full, the oldest is dropped and counted in `dropped()`. |
-| Time | SNTP. Each reading carries `"ts"` (seconds since 1970, UTC) once the clock is known, including readings taken before it was. |
-| Send rate | At most 5 messages a second by default, the Free plan's limit; `maxRate()` raises it for paid plans. The broker silently drops messages over the plan's rate. |
-| Self-description | On connect, `tank1/meta` (retained) lists the readings, units, ranges and command options, so the portal can offer them by name. |
+- **TLS** with Let's Encrypt's root certificates bundled, so the broker's certificate renewals never break a device.
+- **Reconnects** with backoff from 1 s to 60 s, at least 30 s after a refused login.
+- **Online status:** `tank1/status` is `online` while connected and `offline` (retained) when the device drops.
+- **Offline buffer:** readings taken while offline (64 by default) go out oldest first after reconnecting, with their original time.
+- **Send limit:** at most 5 messages a second by default, the Free plan's limit. `maxRate()` raises it.
+- **Self-description:** `tank1/meta` lists readings, units and command options, so the portal offers them by name.
 
-## Messages
-
-- **Readings:** `{"value":72.5,"ts":1798683255}` on `<name>/<reading>`. `ts` is left out until the clock is known.
-- **`send(name, number)`:** the same JSON, sent at once. **`send(name, "text")`:** the text as it is, so an automation can match it.
-- **Commands and `on()`:** a handler gets the value as text, whether the sender wrote `ON` or `{"value":"ON"}`.
-- A name with `/` in `send()` or `on()` is a full topic in the same account, such as `pump1/cmd/pump`.
+Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the value as text, such as `ON`.
 
 ## Calls
 
 | Call | What it does |
 | --- | --- |
-| `PulseBrokerClient pb(user, pass)` | The device login from the portal. |
-| `wifi(ssid, pass)` | Network to join. Leave out if the sketch connects WiFi itself. |
+| `wifi(ssid, pass)` | WiFi network to join (ESP32, Pico W). |
+| `ethernet(csPin)` | Ethernet module's CS pin (STM32). |
 | `name("tank1")` | First part of every topic. Default: the username without `pb_`. |
-| `reading(name, fn, everyMs)` | Calls `fn` on a schedule and publishes the value. `fn` returns `float`; NaN means "nothing this time". |
-| `.unit("%")`, `.range(0, 100)`, `.onChange(0.5)` | Labels for the portal; publish only when the value moves by at least the given amount. |
-| `command(name, handler)`, `.options("ON", "OFF")` | Runs `handler` for values arriving on `<name>/cmd/<command>`. |
-| `on(topic, handler)` | Listens to another topic in the same account. |
-| `send(name, value)` | Publishes now. Returns `false` when offline or over the rate; not buffered. |
+| `reading(name, fn, everyMs)` | Publishes `fn()` on a schedule. Add `.unit("%")`, `.range(0, 100)`, `.onChange(0.5)`. |
+| `command(name, handler)` | Runs `handler` for values sent to `<name>/cmd/<command>`. Add `.options("ON", "OFF")`. |
+| `send(name, value)` | Publishes now. A name with `/` is a full topic, such as `pump1/cmd/pump`. |
+| `on(topic, handler)` | Listens to another device's topic in the same account. |
 | `onLog(fn)`, `onStatus(fn)` | Status lines and changes, for Serial, an LED or a display. |
-| `connected()`, `status()`, `buffered()`, `dropped()`, `configErrors()` | State. |
-| `server(host, port)`, `keepAlive(s)`, `maxRate(n)`, `caCert(pem)` | Another broker, keepalive (default 30 s), send rate, another root certificate. |
+| `connected()`, `buffered()`, `dropped()`, `configErrors()` | State. |
+| `server(host, port)`, `keepAlive(s)`, `maxRate(n)`, `caCert(pem)` | Another broker, keepalive, send rate, another root certificate. |
 
-More readings, commands or buffer space: `pbc::Esp32Client<16, 8, 128> pb(user, pass);` on ESP32 or `pbc::PicoWClient<16, 8, 128> pb(user, pass);` on Pico W (readings, commands and listeners, buffered readings).
-
-## Memory
-
-The library allocates nothing: every table has a fixed size set at compile time. The default `PulseBrokerClient` uses about 2.5 KB of RAM. PubSubClient allocates its message buffer once, in `begin()`, and each board's WiFi and TLS stacks allocate inside the core as usual.
-
-`loop()` returns at once, except while a connect's TLS handshake runs (about 1 to 3 seconds on an ESP32, a little longer on a Pico W, at most 10 s).
+More slots: `pbc::Esp32Client<16, 8, 128>`, `pbc::PicoWClient<16, 8, 128>` or `pbc::Stm32EthClient<16, 8, 128>` (readings, commands and listeners, buffered readings). The library allocates nothing itself; the default client uses about 2.5 KB of RAM, plus the TLS buffers on STM32.
 
 ## Tests
 
 ```sh
 test/host/run.sh    # the portable core on a PC, C++11, 14 and 17, warnings as errors
 ```
-
-## Licence
-
-MIT. See [LICENSE](LICENSE).
