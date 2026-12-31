@@ -1,0 +1,237 @@
+'use strict';
+// Tests for the Node.js package: the pure helpers, then the client and the CLI
+// against a local Aedes broker (the broker PulseBroker is built on).
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const net = require('node:net');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
+const mqtt = require('mqtt');
+const { Aedes } = require('aedes');
+const { PulseBrokerClient, validLevel, validTopic, extractValue, readingPayload, mqttMatch } = require('..');
+
+const CLI = path.join(__dirname, '..', 'bin', 'cli.js');
+const USER = 'pb_0123456789abcdef';
+const PASS = 'right-password';
+
+async function startBroker() {
+  const broker = await Aedes.createBroker({
+    authenticate: (client, username, password, done) => {
+      const ok = username === USER && password && password.toString() === PASS;
+      if (ok) return done(null, true);
+      const err = new Error('bad login');
+      err.returnCode = 4;
+      return done(err, false);
+    },
+  });
+  const server = net.createServer(broker.handle);
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  const url = `mqtt://127.0.0.1:${server.address().port}`;
+  return {
+    url,
+    async close() {
+      await new Promise((res) => broker.close(res));
+      await new Promise((res) => server.close(res));
+    },
+  };
+}
+
+function watcher(url, filter) {
+  const got = [];
+  const c = mqtt.connect(url, { username: USER, password: PASS, clientId: `watch-${Math.random()}` });
+  const ready = new Promise((res) => c.on('connect', () => c.subscribe(filter, { qos: 1 }, () => res())));
+  c.on('message', (topic, payload, packet) => got.push({ topic, text: payload.toString(), retain: packet.retain }));
+  const waitFor = async (pred, ms = 5000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const hit = got.find(pred);
+      if (hit) return hit;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`not seen; got ${JSON.stringify(got)}`);
+  };
+  return { got, ready, waitFor, end: () => new Promise((res) => c.end(true, {}, res)) };
+}
+
+function cli(args, env = {}) {
+  return new Promise((resolve) => {
+    execFile(process.execPath, [CLI, ...args], { env: { ...process.env, ...env }, timeout: 30000 }, (err, stdout, stderr) =>
+      resolve({ code: err ? err.code : 0, stdout, stderr }));
+  });
+}
+
+test('names and topics follow the broker\'s rules', () => {
+  assert.ok(validLevel('tank1', 32));
+  for (const bad of ['', 'a/b', 'a+', '#', '$SYS', 'a|b', 'x'.repeat(32)]) assert.equal(validLevel(bad, 32), false, bad);
+  assert.ok(validTopic('pump1/cmd/pump'));
+  for (const bad of ['', '/a', 'a/', 'a//b', '$SYS/x', 'a/+', 'a/#']) assert.equal(validTopic(bad), false, bad);
+  assert.ok(validTopic('tank1/#', { wildcards: true }));
+  assert.ok(validTopic('+/level', { wildcards: true }));
+  assert.equal(validTopic('tank1/#/x', { wildcards: true }), false);
+  assert.ok(mqttMatch('tank1/#', 'tank1/level'));
+  assert.ok(mqttMatch('+/level', 'tank2/level'));
+  assert.equal(mqttMatch('tank1/+', 'tank1/cmd/pump'), false);
+});
+
+test('values read the same as on the boards', () => {
+  assert.equal(extractValue(Buffer.from('ON')), 'ON');
+  assert.equal(extractValue(Buffer.from(' {"value":"OFF"} ')), 'OFF');
+  assert.equal(extractValue(Buffer.from('{"value":72.5,"ts":1}')), '72.5');
+  assert.equal(extractValue(Buffer.from('{"level":3}')), '{"level":3}');
+  assert.equal(readingPayload(72.5004, 1798683255), '{"value":72.5,"ts":1798683255}');
+  assert.equal(readingPayload(NaN, 1), null);
+});
+
+test('setup mistakes are counted, not sent', () => {
+  const pb = new PulseBrokerClient(USER, PASS);
+  assert.equal(pb.name(), '0123456789abcdef');
+  pb.reading('meta', () => 1, 1000);
+  pb.reading('a/b', () => 1, 1000);
+  pb.command('pu+mp', () => {});
+  pb.on('a/#/b', () => {});
+  assert.equal(pb.configErrors(), 4);
+});
+
+test('a device connects, announces itself, sends readings and gets commands', async () => {
+  const b = await startBroker();
+  const w = watcher(b.url, 'tank1/#');
+  await w.ready;
+  let level = 40;
+  const commands = [];
+  const pb = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'tank1' });
+  pb.reading('level', () => level, 200).unit('%').range(0, 100);
+  pb.command('pump', (v) => commands.push(v)).options('ON', 'OFF');
+  await pb.begin();
+  try {
+    assert.equal(pb.status(), 'online');
+    await w.waitFor((m) => m.topic === 'tank1/status' && m.text === 'online');
+    const meta = await w.waitFor((m) => m.topic === 'tank1/meta');
+    assert.deepEqual(JSON.parse(meta.text), {
+      lib: 'PulseBrokerClient', v: require('../package.json').version,
+      readings: [{ name: 'level', every: 200, unit: '%', min: 0, max: 100 }],
+      commands: [{ name: 'pump', options: ['ON', 'OFF'] }],
+    });
+    const r = await w.waitFor((m) => m.topic === 'tank1/level');
+    const body = JSON.parse(r.text);
+    assert.equal(body.value, 40);
+    assert.ok(Math.abs(body.ts - Date.now() / 1000) < 5, 'ts is now, in seconds');
+
+    // A command, sent the way the portal's rules send it, and the way an app does.
+    const app = mqtt.connect(b.url, { username: USER, password: PASS, clientId: 'app' });
+    await new Promise((res) => app.on('connect', res));
+    app.publish('tank1/cmd/pump', 'OFF');
+    app.publish('tank1/cmd/pump', '{"value":"ON"}');
+    const end = Date.now() + 3000;
+    while (commands.length < 2 && Date.now() < end) await new Promise((res) => setTimeout(res, 25));
+    assert.deepEqual(commands, ['OFF', 'ON']);
+    await new Promise((res) => app.end(true, {}, res));
+
+    assert.equal(await pb.send('door', 'opened'), true);
+    await w.waitFor((m) => m.topic === 'tank1/door' && m.text === 'opened');
+    assert.equal(await pb.send('pump1/cmd/pump', 'OFF'), true, 'full topic in the same account');
+    assert.equal(await pb.send('bad/+', 1), false);
+  } finally {
+    await pb.end();
+    await w.end();
+    await b.close();
+  }
+});
+
+test('readings taken offline wait in the buffer and go out after connecting', async () => {
+  const b = await startBroker();
+  const w = watcher(b.url, 'tank2/level');
+  await w.ready;
+  let n = 0;
+  const pb = new PulseBrokerClient(USER, PASS, { url: b.url.replace(/:\d+$/, ':1'), name: 'tank2', bufferSize: 3 });
+  pb.reading('level', () => ++n, 100);
+  pb.begin();
+  await new Promise((res) => setTimeout(res, 650));
+  assert.equal(pb.buffered(), 3, 'buffer holds its size');
+  assert.ok(pb.dropped() >= 1, 'the oldest were dropped');
+  await pb.end();
+  // Same client, now pointed at the broker: buffered readings arrive oldest first.
+  pb._url = b.url;
+  const kept = pb._buffer.map((e) => e.value);
+  for (const r of pb._readings) r.fn = () => NaN;  // no new readings, so only the buffered ones are sent
+  await pb.begin();
+  try {
+    for (const v of kept) await w.waitFor((m) => JSON.parse(m.text).value === v);
+    assert.deepEqual(w.got.map((m) => JSON.parse(m.text).value), kept);
+    assert.equal(pb.buffered(), 0);
+  } finally {
+    await pb.end();
+    await w.end();
+    await b.close();
+  }
+});
+
+test('the send rate stays inside the plan limit', async () => {
+  const b = await startBroker();
+  const pb = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'rate', maxRate: 5, announce: false });
+  await pb.begin();
+  try {
+    const results = [];
+    for (let i = 0; i < 8; i++) results.push(await pb.send('x', i));
+    assert.equal(results.filter(Boolean).length, 5, 'five a second, the rest refused');
+  } finally {
+    await pb.end();
+    await b.close();
+  }
+});
+
+test('a refused login waits and says so', async () => {
+  const b = await startBroker();
+  const pb = new PulseBrokerClient(USER, 'wrong', { url: b.url });
+  const seen = [];
+  pb.onStatus((s) => seen.push(s));
+  pb.begin();
+  const end = Date.now() + 5000;
+  while (!seen.some((s) => s.startsWith('login refused')) && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+  try {
+    assert.ok(seen.some((s) => s.startsWith('login refused')), `statuses: ${seen}`);
+  } finally {
+    await pb.end();
+    await b.close();
+  }
+});
+
+test('the CLI sends and listens', async () => {
+  const b = await startBroker();
+  try {
+    const w = watcher(b.url, 'tank1/level');
+    await w.ready;
+    const sent = await cli(['send', 'tank1/level', '72', '--url', b.url, '-u', USER, '-p', PASS]);
+    assert.equal(sent.code, 0, sent.stderr);
+    assert.match(sent.stdout, /Sent 72 to tank1\/level/);
+    const m = await w.waitFor((x) => x.topic === 'tank1/level');
+    assert.equal(JSON.parse(m.text).value, 72);
+    await w.end();
+
+    const text = await cli(['send', 'door1/door', 'opened', '--url', b.url, '-u', USER], { PULSEBROKER_PASSWORD: PASS });
+    assert.equal(text.code, 0, text.stderr);
+
+    const bad = await cli(['send', 'tank1/level', '1', '--url', b.url, '-u', USER, '-p', 'wrong']);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /refused the login/);
+
+    const usage = await cli(['send', 'tank1/#', '1', '-u', USER, '-p', PASS]);
+    assert.equal(usage.code, 2);
+
+    // listen: start it, send, and read what it printed.
+    const { spawn } = require('node:child_process');
+    const p = spawn(process.execPath, [CLI, 'listen', 'tank1/#', '--url', b.url, '-u', USER, '-p', PASS]);
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err += d; });
+    const end = Date.now() + 5000;
+    while (!/Listening on/.test(err) && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+    await cli(['send', 'tank1/level', '55', '--url', b.url, '-u', USER, '-p', PASS]);
+    while (!/tank1\/level\s+55/.test(out) && Date.now() < end + 5000) await new Promise((r) => setTimeout(r, 25));
+    p.kill('SIGINT');
+    assert.match(out, /tank1\/level\s+55/);
+  } finally {
+    await b.close();
+  }
+});

@@ -1,0 +1,5 @@
+# Left out of GitHub's ZIP download and release archives, which are for the boards.
+# The Node.js package is installed from npm instead.
+node/ export-ignore
+tools/ export-ignore
+test/ export-ignore
