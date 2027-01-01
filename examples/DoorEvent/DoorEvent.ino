@@ -29,6 +29,7 @@ void setup() {
   pb.wifi("YOUR_WIFI", "YOUR_WIFI_PASSWORD");
 #endif
   pb.name("door1");
+  pb.event("door", "opened", "closed");  // offered in automations before the door first moves
   pb.begin();
 }
 

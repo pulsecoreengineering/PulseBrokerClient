@@ -188,7 +188,7 @@ static void testConnectAnnounce() {
       CHECK_STR(m[i].payload,
                 "{\"lib\":\"PulseBrokerClient\",\"v\":\"" PULSEBROKERCLIENT_VERSION
                 "\",\"readings\":[{\"name\":\"level\",\"every\":2000,\"unit\":\"%\",\"min\":0,\"max\":100}],"
-                "\"commands\":[{\"name\":\"pump\",\"options\":[\"ON\",\"OFF\"]}]}");
+                "\"commands\":[{\"name\":\"pump\",\"options\":[\"ON\",\"OFF\"]}],\"events\":[]}");
     }
   }
   CHECK(sawStatus);
@@ -682,6 +682,40 @@ static void testRollover() {
   CHECK(n == 10);
 }
 
+static void testEvents() {
+  printf("events: declared in meta with their values, sent with send()\n");
+  FakeTransport t;
+  Client c(t, "pb_abc", "s");
+  c.name("bench1");
+  c.reading("temp", readLevel, 10000).unit("C");
+  CHECK(c.event("button", "pressed"));
+  CHECK(c.event("door", "opened", "closed"));
+  CHECK(c.event("alarm"));
+  CHECK(!c.event("button", "again"));       // used twice
+  CHECK(!c.event("temp", "x"));             // a reading's name
+  CHECK(!c.event("status"));                // reserved
+  CHECK(!c.event("a/b"));                   // not one level
+  CHECK(!c.reading("door", readLevel, 1000).ok());  // an event's name
+  CHECK(c.event("fourth"));
+  CHECK(!c.event("fifth"));                 // PBC_MAX_EVENTS is 4
+  CHECK(c.configErrors() == 6);
+  char meta[PBC_META_SIZE];
+  CHECK(c.buildMeta(meta, sizeof(meta)));
+  CHECK(strstr(meta, ",\"events\":[{\"name\":\"button\",\"values\":[\"pressed\"]},"
+                     "{\"name\":\"door\",\"values\":[\"opened\",\"closed\"]},{\"name\":\"alarm\"},"
+                     "{\"name\":\"fourth\"}]}") != 0);
+  c.begin();
+  c.loop();
+  t.take();
+  CHECK(c.send("button", "pressed"));
+  std::vector<Msg> m = t.take();
+  CHECK(m.size() == 1 && m[0].topic == "bench1/button" && m[0].payload == "pressed");
+  FakeTransport t2;
+  Client l(t2, "pb_abc", "s");
+  l.listenOnly();
+  CHECK(!l.event("button", "pressed"));     // a listen-only device sends nothing
+}
+
 static void testMetaTooLarge() {
   printf("meta that doesn't fit is refused whole, not cut\n");
   FakeTransport t;
@@ -713,6 +747,7 @@ int main() {
   testListenOnlyConfirms();
   testRollover();
   testMetaTooLarge();
+  testEvents();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

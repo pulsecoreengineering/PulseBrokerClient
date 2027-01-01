@@ -97,7 +97,7 @@ void loop() { pb.loop(); }
 
 The address comes from DHCP and the MAC address from the chip's unique ID (`mac()` sets your own). TLS uses BearSSL with about 17 KB of buffers; a sketch takes about 105 KB of flash and 31 KB of RAM on an F411. Randomness for TLS comes from the chip's random generator where it has one, mixed with ADC noise and timing; `entropy(fn)` adds a better source, such as a secure element.
 
-More in [examples](examples): **TankLevel**, **PumpCommand** and **DoorEvent**. Each picks the right pins for ESP32, Pico W or STM32 by itself.
+More in [examples](examples): **TankLevel**, **PumpCommand** and **DoorEvent** each pick the right pins for ESP32, Pico W or STM32 by themselves. **BenchTest** tries every feature on a bare ESP32 with nothing wired.
 
 ## From a computer
 
@@ -135,6 +135,7 @@ Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the va
 | `reading(name, fn, everyMs)` | Publishes `fn()` on a schedule. Add `.unit("%")`, `.range(0, 100)`, `.onChange(0.5)`. |
 | `command(name, handler)` | Runs `handler` for values sent to `<name>/cmd/<command>`. Add `.options("ON", "OFF")`. |
 | `commandFailed(why)` | Inside a command handler: the device couldn't do it, so a sender that asked for a confirmation gets "couldn't" and the reason. |
+| `event(name, values…)` | Declares something sent now and then, such as `event("button", "pressed")`, with up to four values. The portal then offers it, and its values, in automations before it first happens. Send it with `send("button", "pressed")`. Up to 4 events (`PBC_MAX_EVENTS`). |
 | `send(name, value)` | Publishes now. A name with `/` is a full topic, such as `pump1/cmd/pump`. |
 | `on(topic, handler)` | Listens to another device's topic in the same account. |
 | `listenOnly()` | For a device whose role in the portal is Only listen. It sends nothing, not even `status` or `meta`; commands and `on()` still work. |

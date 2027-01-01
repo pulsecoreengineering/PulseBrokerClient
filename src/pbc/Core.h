@@ -31,6 +31,9 @@
 // refused, not lost: the device waits longer before trying again.
 #define PBC_EARLY_DROP_MS 10000
 #endif
+#ifndef PBC_MAX_EVENTS
+#define PBC_MAX_EVENTS 4  // events a sketch can declare with event()
+#endif
 #ifndef PBC_MAX_PAYLOAD
 #define PBC_MAX_PAYLOAD 128  // largest incoming command or listened message kept
 #endif
@@ -342,6 +345,10 @@ class BasicClient {
     char topic[TOPIC_LEN];
     ListenFn fn;
   };
+  struct Event {
+    char name[ITEM_LEN];
+    char values[OPTIONS_LEN];
+  };
   struct Entry {
     float value;
     uint32_t takenMs;
@@ -384,15 +391,7 @@ class BasicClient {
     explicit CommandRef(void* slot) : slot_(slot) {}
     /** The values the portal offers for this command, e.g. options("ON", "OFF"). */
     CommandRef& options(const char* a, const char* b = 0, const char* c = 0, const char* d = 0) {
-      if (!slot_) return *this;
-      Writer w(s()->options, OPTIONS_LEN);
-      const char* all[4] = {a, b, c, d};
-      for (int i = 0; i < 4; i++) {
-        if (!all[i] || !validLevel(all[i], OPTIONS_LEN)) continue;
-        if (w.length()) w.put('|');
-        w.put(all[i]);
-      }
-      if (!w.ok()) s()->options[0] = '\0';
+      if (slot_) BasicClient::joinOptions(s()->options, a, b, c, d);
       return *this;
     }
     bool ok() const { return slot_ != 0; }
@@ -413,6 +412,7 @@ class BasicClient {
         readingCount_(0),
         commandCount_(0),
         listenCount_(0),
+        eventCount_(0),
         head_(0),
         count_(0),
         dropped_(0),
@@ -480,7 +480,7 @@ class BasicClient {
       configError("reading name not allowed");
       return ReadingRef(0);
     }
-    if (findReading(readingName) >= 0 || readingCount_ >= MaxReadings) {
+    if (findReading(readingName) >= 0 || findEvent(readingName) >= 0 || readingCount_ >= MaxReadings) {
       configError(readingCount_ >= MaxReadings ? "too many readings; raise the first template number" : "reading name used twice");
       return ReadingRef(0);
     }
@@ -522,6 +522,26 @@ class BasicClient {
     copyText(c.name, ITEM_LEN, commandName);
     c.fn = handler;
     return CommandRef(&c);
+  }
+
+  /**
+   * Something the device sends now and then, not on a schedule, such as a
+   * button press: event("button", "pressed"). Declaring it puts it in the
+   * device's description, so the portal offers it (and its values) in
+   * automations before it has ever happened. Send it with send("button", "pressed").
+   */
+  bool event(const char* eventName, const char* a = 0, const char* b = 0, const char* c = 0, const char* d = 0) {
+    if (listenOnly_) return configError("a listen-only device can't send events");
+    if (!validLevel(eventName, ITEM_LEN) || !strcmp(eventName, "cmd") || !strcmp(eventName, "status") ||
+        !strcmp(eventName, "meta") || findReading(eventName) >= 0)
+      return configError("event name not allowed");
+    if (findEvent(eventName) >= 0 || eventCount_ >= PBC_MAX_EVENTS)
+      return configError(eventCount_ >= PBC_MAX_EVENTS ? "too many events; raise PBC_MAX_EVENTS" : "event name used twice");
+    Event& e = events_[eventCount_++];
+    memset(&e, 0, sizeof(e));
+    copyText(e.name, ITEM_LEN, eventName);
+    joinOptions(e.values, a, b, c, d);
+    return true;
   }
 
   /** Listens to a full topic in the same account, e.g. on("tank1/level", fn). */
@@ -639,25 +659,15 @@ class BasicClient {
       const Command& c = commands_[i];
       if (i) w.put(',');
       w.put("{\"name\":").putJsonString(c.name);
-      if (c.options[0]) {
-        w.put(",\"options\":[");
-        char opt[OPTIONS_LEN];
-        uint8_t n = 0;
-        bool first = true;
-        for (const char* p = c.options;; p++) {
-          if (*p == '|' || *p == '\0') {
-            opt[n] = '\0';
-            if (!first) w.put(',');
-            w.putJsonString(opt);
-            first = false;
-            n = 0;
-            if (!*p) break;
-          } else if (n + 1 < OPTIONS_LEN) {
-            opt[n++] = *p;
-          }
-        }
-        w.put(']');
-      }
+      if (c.options[0]) putOptions(w.put(",\"options\":"), c.options);
+      w.put('}');
+    }
+    w.put("],\"events\":[");
+    for (uint8_t i = 0; i < eventCount_; i++) {
+      const Event& e = events_[i];
+      if (i) w.put(',');
+      w.put("{\"name\":").putJsonString(e.name);
+      if (e.values[0]) putOptions(w.put(",\"values\":"), e.values);
       w.put('}');
     }
     w.put("]}");
@@ -691,6 +701,42 @@ class BasicClient {
     for (uint8_t i = 0; i < readingCount_; i++)
       if (!strcmp(readings_[i].name, n)) return i;
     return -1;
+  }
+  int findEvent(const char* n) const {
+    for (uint8_t i = 0; i < eventCount_; i++)
+      if (!strcmp(events_[i].name, n)) return i;
+    return -1;
+  }
+  /** "ON|OFF" from up to four values; empty if they don't fit. */
+  static void joinOptions(char* out, const char* a, const char* b, const char* c, const char* d) {
+    Writer w(out, OPTIONS_LEN);
+    const char* all[4] = {a, b, c, d};
+    for (int i = 0; i < 4; i++) {
+      if (!all[i] || !validLevel(all[i], OPTIONS_LEN)) continue;
+      if (w.length()) w.put('|');
+      w.put(all[i]);
+    }
+    if (!w.ok()) out[0] = '\0';
+  }
+  /** "ON|OFF" as the JSON array ["ON","OFF"]. */
+  static void putOptions(Writer& w, const char* joined) {
+    w.put('[');
+    char one[OPTIONS_LEN];
+    uint8_t n = 0;
+    bool first = true;
+    for (const char* p = joined;; p++) {
+      if (*p == '|' || *p == '\0') {
+        one[n] = '\0';
+        if (!first) w.put(',');
+        w.putJsonString(one);
+        first = false;
+        n = 0;
+        if (!*p) break;
+      } else if (n + 1 < OPTIONS_LEN) {
+        one[n++] = *p;
+      }
+    }
+    w.put(']');
   }
   int findCommand(const char* n) const {
     for (uint8_t i = 0; i < commandCount_; i++)
@@ -986,6 +1032,8 @@ class BasicClient {
   uint8_t commandCount_;
   Listen listens_[MaxCommands ? MaxCommands : 1];
   uint8_t listenCount_;
+  Event events_[PBC_MAX_EVENTS ? PBC_MAX_EVENTS : 1];
+  uint8_t eventCount_;
 
   Entry buffer_[BufferSize];
   uint16_t head_;
