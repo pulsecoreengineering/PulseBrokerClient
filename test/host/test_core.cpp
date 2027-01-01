@@ -49,8 +49,8 @@ class FakeTransport : public pbc::Transport {
   int connect(const pbc::ConnectOptions& o) override {
     connectCalls++;
     last = o;
-    willTopic = o.willTopic;
-    willPayload = o.willPayload;
+    willTopic = o.willTopic ? o.willTopic : "";
+    willPayload = o.willPayload ? o.willPayload : "";
     clientId = o.clientId;
     host = o.host;
     if (connectResult == 0) conn = true;
@@ -486,6 +486,7 @@ static void testReconnectAfterDrop() {
   c.command("pump", onPump);
   c.begin();
   c.loop();
+  run(c, t, 15000);  // a session that lasted, then...
   t.take();
   t.subs.clear();
   t.conn = false;  // keepalive lost, WiFi still up
@@ -496,6 +497,84 @@ static void testReconnectAfterDrop() {
   CHECK(t.subs.size() == 1);
   std::vector<Msg> m = t.take();
   CHECK(!m.empty() && m[0].topic == "x/status" && m[0].payload == "online");
+}
+
+static void testEarlyDrop() {
+  printf("cut off right after sign-in: back off and say why, not reconnect every second\n");
+  FakeTransport t;
+  Client c(t, "pb_abc", "s");
+  c.name("x");
+  c.onLog(onLog);
+  logLines.clear();
+  c.begin();
+  c.loop();
+  CHECK(t.connectCalls == 1);
+  // The broker cuts the session on every sign-in, as it does for a
+  // listen-only device that sends its status.
+  for (int i = 0; i < 6000; i++) {  // 10 minutes
+    if (t.conn && c.connected()) t.conn = false;
+    t.now += 100;
+    c.loop();
+  }
+  CHECK(t.connectCalls >= 10 && t.connectCalls <= 25);
+  bool hinted = false;
+  for (size_t i = 0; i < logLines.size(); i++)
+    if (logLines[i].find("check the device's role") != std::string::npos) hinted = true;
+  CHECK(hinted);
+
+  // Once a session lasts, the wait starts from 1 s again.
+  run(c, t, 70000);
+  CHECK(c.connected());
+  run(c, t, 15000);
+  int before = t.connectCalls;
+  t.conn = false;
+  t.now += 10;
+  c.loop();
+  CHECK(t.connectCalls == before + 1);
+  CHECK(c.connected());
+}
+
+static void testListenOnly() {
+  printf("listen only: no will, status, meta or sends; commands still arrive\n");
+  FakeTransport t;
+  Client c(t, "pb_abc", "s");
+  c.name("lamp");
+  c.onLog(onLog);
+  logLines.clear();
+  CHECK(c.listenOnly());
+  CHECK(c.isListenOnly());
+  c.command("pump", onPump);
+  c.on("tank1/level", onHeard);
+  CHECK(c.configErrors() == 0);
+  c.reading("level", readLevel, 1000);
+  CHECK(c.configErrors() == 1);
+  c.begin();
+  c.loop();
+  CHECK(c.connected());
+  CHECK_STR(t.willTopic, "");
+  CHECK(!t.last.willRetain);
+  CHECK(t.take().empty());
+  CHECK(t.subs.size() == 2);
+  CHECK(!c.send("x", 1));
+  CHECK(!c.send("tank1/cmd/pump", "ON"));
+  CHECK(t.take().empty());
+  size_t said = 0;
+  for (size_t i = 0; i < logLines.size(); i++)
+    if (logLines[i].find("listen-only") != std::string::npos) said++;
+  CHECK(said >= 1);
+  commandCalls = 0;
+  t.deliver("lamp/cmd/pump", "OFF");
+  CHECK(commandCalls == 1);
+  CHECK_STR(lastCommand, "OFF");
+  t.deliver("tank1/level", "{\"value\":40}");
+  CHECK_STR(lastHeard, "40");
+
+  // listenOnly() after a reading is a setup mistake too.
+  FakeTransport t2;
+  Client d(t2, "pb_abc", "s");
+  d.reading("level", readLevel, 1000);
+  CHECK(!d.listenOnly());
+  CHECK(d.configErrors() == 1);
 }
 
 static void testRollover() {
@@ -538,6 +617,8 @@ int main() {
   testOnChange();
   testBackoff();
   testReconnectAfterDrop();
+  testEarlyDrop();
+  testListenOnly();
   testRollover();
   testMetaTooLarge();
   printf("%d checks, %d failed\n", checks, failures);

@@ -26,6 +26,11 @@
 #ifndef PBC_META_SIZE
 #define PBC_META_SIZE 512  // largest <device>/meta message
 #endif
+#ifndef PBC_EARLY_DROP_MS
+// A session the broker closes sooner than this after sign-in counts as
+// refused, not lost: the device waits longer before trying again.
+#define PBC_EARLY_DROP_MS 10000
+#endif
 #ifndef PBC_MAX_PAYLOAD
 #define PBC_MAX_PAYLOAD 128  // largest incoming command or listened message kept
 #endif
@@ -369,6 +374,9 @@ class BasicClient {
         begun_(false),
         backoffMs_(0),
         nextAttemptMs_(0),
+        onlineSinceMs_(0),
+        listenOnly_(false),
+        sendRefusedLogged_(false),
         tokensMilli_(0),
         lastRefillMs_(0),
         statusFn_(0),
@@ -401,7 +409,23 @@ class BasicClient {
   /** Messages per second this device may send. The Free plan allows 5. */
   void maxRate(uint8_t perSecond) { ratePerSecond_ = perSecond ? perSecond : 1; }
 
+  /**
+   * For a device whose role in the portal is "Only listen": it sends nothing,
+   * not even its online status or description, because the broker cuts off a
+   * listen-only device the moment it sends. Commands and on() still work.
+   */
+  bool listenOnly() {
+    listenOnly_ = true;
+    if (readingCount_) return configError("a listen-only device can't have readings");
+    return true;
+  }
+  bool isListenOnly() const { return listenOnly_; }
+
   ReadingRef reading(const char* readingName, ReadFn fn, uint32_t everyMs) {
+    if (listenOnly_) {
+      configError("a listen-only device can't have readings");
+      return ReadingRef(0);
+    }
     if (!fn || !validLevel(readingName, ITEM_LEN) || !strcmp(readingName, "cmd") || !strcmp(readingName, "status") ||
         !strcmp(readingName, "meta")) {
       configError("reading name not allowed");
@@ -478,7 +502,13 @@ class BasicClient {
       return;
     }
     if (!t_.connected()) {
-      if (status_ == STATUS_ONLINE || status_ == STATUS_NO_NETWORK) {
+      if (status_ == STATUS_ONLINE && (uint32_t)(now - onlineSinceMs_) < PBC_EARLY_DROP_MS) {
+        // Cut off right after sign-in: most likely the device sent where its
+        // role or topics don't allow. Trying again at once would only repeat it.
+        log("the broker closed the connection right after sign-in; check the device's role and topics in the portal "
+            "(a device that only listens needs listenOnly())");
+        scheduleRetry(now);
+      } else if (status_ == STATUS_ONLINE || status_ == STATUS_NO_NETWORK) {
         // Just lost the session, or the network just came back: try now.
         if (status_ == STATUS_ONLINE) log("connection lost");
         nextAttemptMs_ = now;
@@ -488,6 +518,8 @@ class BasicClient {
       tryConnect();
       if (!t_.connected()) return;
     }
+    // A session that has lasted is a good one: the next loss retries at once.
+    if (backoffMs_ && (uint32_t)(now - onlineSinceMs_) >= PBC_EARLY_DROP_MS) backoffMs_ = 0;
     t_.poll();
     if (t_.connected()) drain();
   }
@@ -698,6 +730,11 @@ class BasicClient {
   }
 
   bool sendRaw(const char* nameOrTopic, const char* payload) {
+    if (listenOnly_) {
+      if (!sendRefusedLogged_) log("send() does nothing on a listen-only device");
+      sendRefusedLogged_ = true;
+      return false;
+    }
     char topic[TOPIC_LEN];
     if (strchr(nameOrTopic ? nameOrTopic : "", '/')) {
       if (!validTopic(nameOrTopic)) return false;
@@ -725,46 +762,57 @@ class BasicClient {
     o.clientId = clientId_;
     o.username = username_;
     o.password = password_;
-    o.willTopic = statusTopic;
-    o.willPayload = "offline";
-    o.willRetain = true;
+    // A listen-only device has no will: the broker would drop it anyway.
+    o.willTopic = listenOnly_ ? 0 : statusTopic;
+    o.willPayload = listenOnly_ ? 0 : "offline";
+    o.willRetain = !listenOnly_;
     o.keepAliveSeconds = keepAlive_;
     int rc = t_.connect(o);
     uint32_t now = t_.millisNow();
     if (rc == CONNECT_OK && t_.connected()) {
-      backoffMs_ = 0;
+      // backoffMs_ is cleared once the session has lasted PBC_EARLY_DROP_MS (see loop()).
+      onlineSinceMs_ = now;
       setStatus(STATUS_ONLINE);
       announce(statusTopic);
       return;
     }
-    // Backoff: 1 s, 2 s, 4 s ... up to 60 s, each with random jitter so a
-    // whole site of devices doesn't come back at the same second.
-    backoffMs_ = backoffMs_ ? backoffMs_ * 2 : 1000;
-    if (backoffMs_ > 60000) backoffMs_ = 60000;
-    uint32_t wait = backoffMs_ / 2 + t_.random32() % (backoffMs_ / 2 + 1);
     if (rc == CONNECT_BAD_CREDENTIALS || rc == CONNECT_NOT_AUTHORISED) {
+      uint32_t wait = nextBackoff();
       if (wait < 30000) wait = 30000;  // a wrong password won't fix itself in a second
       nextAttemptMs_ = now + wait;
       setStatus(STATUS_LOGIN_REFUSED);
       return;
     }
-    nextAttemptMs_ = now + wait;
+    scheduleRetry(now);
+  }
+
+  // Backoff: 1 s, 2 s, 4 s ... up to 60 s, each with random jitter so a
+  // whole site of devices doesn't come back at the same second.
+  uint32_t nextBackoff() {
+    backoffMs_ = backoffMs_ ? backoffMs_ * 2 : 1000;
+    if (backoffMs_ > 60000) backoffMs_ = 60000;
+    return backoffMs_ / 2 + t_.random32() % (backoffMs_ / 2 + 1);
+  }
+  void scheduleRetry(uint32_t now) {
+    nextAttemptMs_ = now + nextBackoff();
     setStatus(STATUS_WAITING_TO_RETRY);
   }
 
   /** Online: say so, describe this device, and subscribe to its commands. */
   void announce(const char* statusTopic) {
-    t_.publish(statusTopic, "online", true);
-    char meta[PBC_META_SIZE];
     char topic[TOPIC_LEN];
-    if (buildMeta(meta, sizeof(meta)) && topicFor(topic, name_, "meta")) {
-      t_.publish(topic, meta, true);
-    } else {
-      log("meta message too large; raise PBC_META_SIZE");
+    if (!listenOnly_) {
+      t_.publish(statusTopic, "online", true);
+      char meta[PBC_META_SIZE];
+      if (buildMeta(meta, sizeof(meta)) && topicFor(topic, name_, "meta")) {
+        t_.publish(topic, meta, true);
+      } else {
+        log("meta message too large; raise PBC_META_SIZE");
+      }
+      // status and meta count against the broker's rate limit too.
+      takeToken();
+      takeToken();
     }
-    // status and meta count against the broker's rate limit too.
-    takeToken();
-    takeToken();
     // One exact subscription per command, so the portal lists each one as a
     // device that listens (it doesn't offer wildcard subscriptions).
     for (uint8_t i = 0; i < commandCount_; i++)
@@ -828,6 +876,9 @@ class BasicClient {
   bool begun_;
   uint32_t backoffMs_;
   uint32_t nextAttemptMs_;
+  uint32_t onlineSinceMs_;
+  bool listenOnly_;
+  bool sendRefusedLogged_;
   uint32_t tokensMilli_;
   uint32_t lastRefillMs_;
   StatusFn statusFn_;

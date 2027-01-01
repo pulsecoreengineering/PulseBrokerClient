@@ -113,11 +113,13 @@ See [node/README.md](node/README.md). Any MQTT client, Mosquitto's included, wor
 ## What it does for you
 
 - **TLS** with Let's Encrypt's root certificates bundled, so the broker's certificate renewals never break a device.
-- **Reconnects** with backoff from 1 s to 60 s, at least 30 s after a refused login.
+- **Reconnects** with backoff from 1 s to 60 s, at least 30 s after a refused login. If the broker cuts the device off right after sign-in, it keeps backing off and logs a hint to check the device's role.
 - **Online status:** `tank1/status` is `online` while connected and `offline` (retained) when the device drops.
 - **Offline buffer:** readings taken while offline (64 by default) go out oldest first after reconnecting, with their original time.
 - **Send limit:** at most 5 messages a second by default, the Free plan's limit. `maxRate()` raises it.
 - **Self-description:** `tank1/meta` lists readings, units and command options, so the portal offers them by name.
+
+A device whose role is Only send can't receive commands: the broker refuses them without an error the board can see, so leave commands out of its sketch.
 
 Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the value as text, such as `ON`.
 
@@ -132,6 +134,7 @@ Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the va
 | `command(name, handler)` | Runs `handler` for values sent to `<name>/cmd/<command>`. Add `.options("ON", "OFF")`. |
 | `send(name, value)` | Publishes now. A name with `/` is a full topic, such as `pump1/cmd/pump`. |
 | `on(topic, handler)` | Listens to another device's topic in the same account. |
+| `listenOnly()` | For a device whose role in the portal is Only listen. It sends nothing, not even `status` or `meta`; commands and `on()` still work. |
 | `onLog(fn)`, `onStatus(fn)` | Status lines and changes, for Serial, an LED or a display. |
 | `connected()`, `buffered()`, `dropped()`, `configErrors()` | State. |
 | `server(host, port)`, `keepAlive(s)`, `maxRate(n)`, `caCert(pem)` | Another broker, keepalive, send rate, another root certificate. |
