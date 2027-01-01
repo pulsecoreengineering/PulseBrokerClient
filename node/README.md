@@ -34,7 +34,7 @@ await pb.send('tank1/cmd/pump', 'OFF');     // a full topic, or a name under thi
 
 Like the board library, it reconnects with backoff, marks `till1/status` online and offline, keeps readings taken while offline (64 by default), keeps to 5 messages a second unless `maxRate` says more, and publishes `till1/meta` so the portal offers its readings and commands by name. TLS uses Node's own trusted certificates.
 
-Options: `name`, `host`, `port`, `url` (another broker, such as `mqtt://localhost:1883`), `ca`, `keepAlive`, `maxRate`, `bufferSize`, `announce`.
+Options: `name`, `host`, `port`, `url` (another broker, such as `mqtt://localhost:1883`), `ca`, `keepAlive`, `maxRate`, `bufferSize`, `announce`, `listenOnly` (for a device whose role in the portal is Only listen: it sends nothing, not even `status` or `meta`). Commands or listens that the broker refuses, as it does for an Only send device, are logged.
 
 ## Tests
 

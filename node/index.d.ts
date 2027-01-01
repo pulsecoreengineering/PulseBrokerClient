@@ -19,6 +19,8 @@ export interface ClientOptions {
   bufferSize?: number;
   /** Online/offline status and the meta message. Default true; false for a tool that isn't a device. */
   announce?: boolean;
+  /** For a device whose role in the portal is Only listen: sends nothing, not even status or meta. */
+  listenOnly?: boolean;
 }
 
 export interface ReadingRef {

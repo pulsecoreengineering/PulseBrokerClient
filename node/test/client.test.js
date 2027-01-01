@@ -15,8 +15,14 @@ const CLI = path.join(__dirname, '..', 'bin', 'cli.js');
 const USER = 'pb_0123456789abcdef';
 const PASS = 'right-password';
 
-async function startBroker() {
+// role: 'pubsub' (default), 'sub' (only listen: a publish closes the connection, as
+// PulseBroker does) or 'pub' (only send: subscriptions are refused). Watchers are exempt.
+async function startBroker({ role = 'pubsub' } = {}) {
+  const isDevice = (client) => client && !String(client.id).startsWith('watch-');
   const broker = await Aedes.createBroker({
+    authorizePublish: (client, packet, done) =>
+      done(role === 'sub' && isDevice(client) && packet !== client.will ? new Error('Publish denied') : null),
+    authorizeSubscribe: (client, sub, done) => done(null, role === 'pub' && isDevice(client) ? null : sub),
     authenticate: (client, username, password, done) => {
       const ok = username === USER && password && password.toString() === PASS;
       if (ok) return done(null, true);
@@ -242,4 +248,67 @@ test('the CLI sends and listens', async () => {
   } finally {
     await b.close();
   }
+});
+
+test('an only-listen device sends nothing and stays connected with listenOnly', async () => {
+  const b = await startBroker({ role: 'sub' });
+  const w = watcher(b.url, '#');
+  await w.ready;
+  const logs = [];
+  const pb = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'lamp', listenOnly: true });
+  pb.onLog((l) => logs.push(l));
+  pb.reading('level', () => 1, 1000);
+  assert.equal(pb.configErrors(), 1);
+  let heard = null;
+  pb.on('tank1/level', (v) => { heard = v; });
+  let closes = 0;
+  pb.onStatus((s) => { if (s === 'waiting to retry') closes++; });
+  await pb.begin();
+  assert.equal(await pb.send('x', 1), false);
+  assert.ok(logs.some((l) => l.includes('listen-only')));
+  await new Promise((r) => setTimeout(r, 300));
+  const wc = mqtt.connect(b.url, { username: USER, password: PASS, clientId: 'watch-pub' });
+  await new Promise((res) => wc.on('connect', res));
+  wc.publish('tank1/level', '{"value":40}');
+  const end = Date.now() + 3000;
+  while (heard === null && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(heard, '40');
+  assert.equal(closes, 0);
+  assert.ok(pb.connected());
+  assert.equal(w.got.filter((m) => m.topic.startsWith('lamp/')).length, 0);
+  await new Promise((res) => wc.end(true, {}, res));
+  await pb.end();
+  await w.end();
+  await b.close();
+});
+
+test('cut off right after sign-in: backs off and says why', async () => {
+  const b = await startBroker({ role: 'sub' });
+  const logs = [];
+  let connects = 0;
+  const pb = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'lamp' }); // forgot listenOnly
+  pb.onLog((l) => logs.push(l));
+  pb.onStatus((s) => { if (s === 'online') connects++; });
+  pb.begin();
+  await new Promise((r) => setTimeout(r, 4500));
+  await pb.end();
+  await b.close();
+  // Reconnecting at once would sign in 5 or more times in 4.5 s; backing off, at most 4.
+  assert.ok(connects >= 2 && connects <= 4, `signed in ${connects} times`);
+  assert.ok(logs.some((l) => l.includes("check the device's role")), JSON.stringify(logs));
+});
+
+test('an only-send device logs the commands the broker refuses', async () => {
+  const b = await startBroker({ role: 'pub' });
+  const logs = [];
+  const pb = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'tank1' });
+  pb.onLog((l) => logs.push(l));
+  pb.command('pump', () => {});
+  await pb.begin();
+  const end = Date.now() + 3000;
+  while (!logs.some((l) => l.includes('refused')) && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(logs.some((l) => l.includes('refused') && l.includes('tank1/cmd/pump')), JSON.stringify(logs));
+  assert.ok(pb.connected());
+  await pb.end();
+  await b.close();
 });

@@ -13,6 +13,9 @@ const DEFAULT_PORT = 17513;
 const NAME_LEN = 32;
 const ITEM_LEN = 24;
 const TOPIC_LEN = 96;
+// A session the broker closes sooner than this after sign-in counts as refused,
+// not lost: the device keeps backing off instead of reconnecting at once.
+const EARLY_DROP_MS = 10000;
 const STATUS = Object.freeze({
   IDLE: 'idle',
   CONNECTING: 'connecting',
@@ -63,7 +66,8 @@ class PulseBrokerClient {
    * @param {string} username  device username from the portal (pb_...)
    * @param {string} password  device password
    * @param {object} [options] name, host, port, url, keepAlive (s), maxRate (msg/s), bufferSize, ca,
-   *   announce (default true: online/offline status and the meta message; false for a tool that isn't a device)
+   *   announce (default true: online/offline status and the meta message; false for a tool that isn't a device),
+   *   listenOnly (for a device whose role in the portal is Only listen: sends nothing, not even status or meta)
    */
   constructor(username, password, options = {}) {
     this._username = username;
@@ -90,7 +94,10 @@ class PulseBrokerClient {
     this._tokens = this._rate;
     this._lastRefill = Date.now();
     this._ended = false;
-    this._announce = options.announce !== false;
+    this._listenOnly = options.listenOnly === true;
+    this._announce = options.announce !== false && !this._listenOnly;
+    this._onlineSince = 0;
+    this._sendRefusedLogged = false;
 
     let n = typeof username === 'string' ? username : '';
     if (n.startsWith('pb_')) n = n.slice(3);
@@ -112,7 +119,8 @@ class PulseBrokerClient {
   reading(readingName, fn, everyMs) {
     const r = { name: readingName, fn, every: Math.max(100, everyMs || 1000), unit: '', min: null, max: null, delta: 0, last: null, timer: null };
     const ok = typeof fn === 'function' && validLevel(readingName, ITEM_LEN) && !['cmd', 'status', 'meta'].includes(readingName);
-    if (!ok) this._configError('reading name not allowed');
+    if (this._listenOnly) this._configError("a listen-only device can't have readings");
+    else if (!ok) this._configError('reading name not allowed');
     else if (this._readings.some((x) => x.name === readingName)) this._configError('reading name used twice');
     else this._readings.push(r);
     const ref = {
@@ -130,7 +138,7 @@ class PulseBrokerClient {
     else if (this._commands.some((x) => x.name === commandName)) this._configError('command name used twice');
     else {
       this._commands.push(c);
-      if (this._client && this._status === STATUS.ONLINE) this._client.subscribe(this._topic('cmd', commandName), { qos: 1 });
+      if (this._client && this._status === STATUS.ONLINE) this._subscribe(this._client, [this._topic('cmd', commandName)]);
     }
     const ref = { options: (...opts) => { c.options = opts.filter((o) => validLevel(String(o), 40)).map(String); return ref; } };
     return ref;
@@ -140,7 +148,7 @@ class PulseBrokerClient {
   on(topic, handler) {
     if (typeof handler !== 'function' || !validTopic(topic, { wildcards: true })) return this._configError('listen topic not allowed');
     this._listens.push({ topic, handler });
-    if (this._client && this._status === STATUS.ONLINE) this._client.subscribe(topic, { qos: 1 });
+    if (this._client && this._status === STATUS.ONLINE) this._subscribe(this._client, [topic]);
     return true;
   }
 
@@ -187,6 +195,11 @@ class PulseBrokerClient {
    * text as it is. Resolves false when offline, over the send rate or refused.
    */
   send(nameOrTopic, value, { retain = false } = {}) {
+    if (this._listenOnly) {
+      if (!this._sendRefusedLogged) this._log('send() does nothing on a listen-only device');
+      this._sendRefusedLogged = true;
+      return Promise.resolve(false);
+    }
     const topic = String(nameOrTopic || '').includes('/') ? nameOrTopic : this._topic(nameOrTopic);
     const ok = String(nameOrTopic || '').includes('/') ? validTopic(topic) : validLevel(nameOrTopic, ITEM_LEN);
     if (!ok) return Promise.resolve(false);
@@ -307,13 +320,14 @@ class PulseBrokerClient {
 
     client.on('connect', () => {
       if (client !== this._client) return;
-      this._backoff = 0;
+      // The backoff is cleared once the session has lasted EARLY_DROP_MS (see 'close').
+      this._onlineSince = Date.now();
       if (this._announce) {
         client.publish(this._topic('status'), 'online', { qos: 1, retain: true });
         client.publish(this._topic('meta'), this.meta(), { qos: 1, retain: true });
       }
       const subs = [...this._commands.map((c) => this._topic('cmd', c.name)), ...this._listens.map((l) => l.topic)];
-      if (subs.length) client.subscribe(subs, { qos: 1 });
+      if (subs.length) this._subscribe(client, subs);
       this._setStatus(STATUS.ONLINE);
       this._drain();
     });
@@ -335,7 +349,16 @@ class PulseBrokerClient {
 
     client.on('close', () => {
       if (client !== this._client || this._ended) return;
-      if (this._status === STATUS.ONLINE) this._log('connection lost');
+      const wasOnline = this._status === STATUS.ONLINE;
+      const early = wasOnline && Date.now() - this._onlineSince < EARLY_DROP_MS;
+      if (early) {
+        // Cut off right after sign-in: most likely the device sent where its role or
+        // topics don't allow. Reconnecting at once would only repeat it.
+        this._log("the broker closed the connection right after sign-in; check the device's role and topics in the portal (a device that only listens needs listenOnly: true)");
+      } else if (wasOnline) {
+        this._log('connection lost');
+        this._backoff = 0; // a session that lasted: start again from 1 s
+      }
       client.removeAllListeners();
       client.on('error', () => {});
       client.end(true);
@@ -349,6 +372,20 @@ class PulseBrokerClient {
         this._setStatus(STATUS.WAITING_TO_RETRY);
       }
       this._later(wait, () => this._connect());
+    });
+  }
+
+  /** Subscribes and logs any filter the broker refuses (granted QoS 128), as it does for an Only send device. */
+  _subscribe(client, topics) {
+    client.subscribe(topics, { qos: 1 }, (err, granted) => {
+      if (err && (err.code === 128 || /^Subscribe error/.test(err.message))) {
+        // mqtt.js turns a refused filter (SUBACK 128) into an error for the whole call.
+        return void this._log(`the broker refused to let this device listen to ${topics.join(', ')}; check the device's role and topics in the portal`);
+      }
+      if (err) return void this._log(`subscribe failed: ${err.message}`);
+      for (const g of granted || []) {
+        if (g && g.qos === 128) this._log(`the broker refused to let this device listen to ${g.topic}; check the device's role and topics in the portal`);
+      }
     });
   }
 
