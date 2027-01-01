@@ -98,6 +98,8 @@ class PulseBrokerClient {
     this._announce = options.announce !== false && !this._listenOnly;
     this._onlineSince = 0;
     this._sendRefusedLogged = false;
+    this._waiting = new Map(); // command id -> { resolve, timer, ackTopic }
+    this._ackSubs = new Set(); // <topic>/ack this session listens on for sendCommand()
 
     let n = typeof username === 'string' ? username : '';
     if (n.startsWith('pb_')) n = n.slice(3);
@@ -206,6 +208,68 @@ class PulseBrokerClient {
     const payload = typeof value === 'number' ? readingPayload(value, Math.floor(Date.now() / 1000)) : String(value);
     if (payload === null || !this.connected() || !this._takeToken()) return Promise.resolve(false);
     return new Promise((res) => this._client.publish(topic, payload, { qos: 0, retain }, (err) => res(!err)));
+  }
+
+  /**
+   * Sends a command the way a PulseBroker automation does, and optionally waits
+   * for the device to confirm it (PulseBrokerClient devices do by themselves).
+   *   expiresIn  seconds: the device skips it after that, and with retain the
+   *              broker forgets it then, so an offline device never gets a stale one
+   *   retain     keep it on the broker for a device that's offline
+   *   waitMs     wait this long for the device's answer on <topic>/ack
+   * Resolves { sent, confirmed, ok, error }: confirmed is null when not asked,
+   * false when no answer came in time; ok is false when the device said it couldn't.
+   */
+  async sendCommand(topic, value, { expiresIn = 0, retain = false, waitMs = 0 } = {}) {
+    const result = { sent: false, confirmed: null, ok: null, error: null };
+    if (this._listenOnly) {
+      if (!this._sendRefusedLogged) this._log('sendCommand() does nothing on a listen-only device');
+      this._sendRefusedLogged = true;
+      return result;
+    }
+    if (!validTopic(topic) || topic.endsWith('/ack')) return result;
+    if (!this.connected() || !this._takeToken()) return result;
+    const body = { value };
+    if (expiresIn > 0) body.exp = Math.floor(Date.now() / 1000) + Math.ceil(expiresIn);
+    const wait = waitMs > 0;
+    let answer = null;
+    if (wait) {
+      body.id = `c${crypto.randomBytes(6).toString('hex')}`;
+      const ackTopic = `${topic}/ack`;
+      answer = new Promise((resolve) => {
+        const timer = setTimeout(() => { this._waiting.delete(body.id); resolve(null); }, waitMs);
+        this._waiting.set(body.id, { resolve, timer, ackTopic });
+      });
+      // Listen for the answer before sending, so a quick device isn't missed. The
+      // subscription stays for the session: unsubscribing and subscribing again at
+      // once can lose the second one.
+      let subscribed = this._ackSubs.has(ackTopic);
+      if (!subscribed) {
+        subscribed = await new Promise((res) => this._client.subscribe(ackTopic, { qos: 1 }, (err, granted) => res(!err && granted && granted[0] && granted[0].qos !== 128)));
+        if (subscribed) this._ackSubs.add(ackTopic);
+      }
+      if (!subscribed) {
+        this._log(`the broker refused to let this login listen to ${ackTopic}, so it can't wait for the answer; give it a role that may listen`);
+        clearTimeout(this._waiting.get(body.id).timer);
+        this._waiting.delete(body.id);
+        return result;
+      }
+    }
+    const payload = body.exp || body.id ? JSON.stringify(body) : String(value);
+    result.sent = await new Promise((res) => this._client.publish(topic, payload, { qos: 1, retain }, (err) => res(!err)));
+    if (!wait) return result;
+    if (!result.sent) {
+      const w = this._waiting.get(body.id);
+      if (w) { clearTimeout(w.timer); this._waiting.delete(body.id); }
+      return result;
+    }
+    const a = await answer;
+    if (!a) { result.confirmed = false; return result; }
+    result.confirmed = true;
+    result.ok = a.ok !== false;
+    if (a.ok === false) result.error = typeof a.error === 'string' ? a.error : 'the device could not do it';
+    if (retain && this._client) this._client.publish(topic, '', { qos: 1, retain: true }); // done: don't keep it
+    return result;
   }
 
   connected() { return !!(this._client && this._client.connected && this._status === STATUS.ONLINE); }
@@ -322,6 +386,7 @@ class PulseBrokerClient {
       if (client !== this._client) return;
       // The backoff is cleared once the session has lasted EARLY_DROP_MS (see 'close').
       this._onlineSince = Date.now();
+      this._ackSubs.clear(); // a new session (clean): listen again when needed
       if (this._announce) {
         client.publish(this._topic('status'), 'online', { qos: 1, retain: true });
         client.publish(this._topic('meta'), this.meta(), { qos: 1, retain: true });
@@ -333,11 +398,12 @@ class PulseBrokerClient {
     });
 
     client.on('message', (topic, payload) => {
+      if (topic.endsWith('/ack') && this._takeAnswer(topic, payload)) return;
       const value = extractValue(payload);
       const prefix = `${this._name}/cmd/`;
       if (topic.startsWith(prefix)) {
         const c = this._commands.find((x) => x.name === topic.slice(prefix.length));
-        if (c) return void this._safe(() => c.handler(value, topic));
+        if (c) return void this._runCommand(c, topic, payload);
       }
       for (const l of this._listens) if (mqttMatch(l.topic, topic)) this._safe(() => l.handler(value, topic));
     });
@@ -387,6 +453,56 @@ class PulseBrokerClient {
         if (g && g.qos === 128) this._log(`the broker refused to let this device listen to ${g.topic}; check the device's role and topics in the portal`);
       }
     });
+  }
+
+  /**
+   * A command: plain text, or {"value", "exp", "id"}. Skipped when "exp" has
+   * passed or the message is empty (a kept command being cleared). With an "id",
+   * the answer goes on <topic>/ack once the handler is done: ok, or the error
+   * it threw (a listen-only device may send this too).
+   */
+  async _runCommand(c, topic, payload) {
+    const text = (Buffer.isBuffer(payload) ? payload.toString('utf8') : String(payload)).trim();
+    if (!text) return;
+    let id = null;
+    let exp = null;
+    if (text.startsWith('{')) {
+      try {
+        const o = JSON.parse(text);
+        if (o && typeof o.id === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(o.id)) id = o.id;
+        if (o && typeof o.exp === 'number' && Number.isFinite(o.exp)) exp = o.exp > 1e12 ? o.exp / 1000 : o.exp;
+      } catch (e) { /* not JSON: the text is the value */ }
+    }
+    if (exp !== null && exp < Date.now() / 1000) {
+      this._log(`skipped a command on ${topic} that expired before it arrived`);
+      if (id) this._answer(topic, { id, ok: false, error: 'expired before it arrived' });
+      return;
+    }
+    let error = null;
+    try {
+      await c.handler(extractValue(text), topic);
+    } catch (e) {
+      error = (e && e.message) || 'failed';
+      this._log(`handler failed: ${error}`);
+    }
+    if (id) this._answer(topic, error ? { id, ok: false, error: String(error).slice(0, 120) } : { id, ok: true });
+  }
+
+  _answer(topic, body) {
+    if (this._client && this._client.connected) this._client.publish(`${topic}/ack`, JSON.stringify(body), { qos: 1 });
+  }
+
+  /** A device's answer to a command sendCommand() sent and is waiting on. */
+  _takeAnswer(topic, payload) {
+    let o;
+    try { o = JSON.parse(payload.toString('utf8')); } catch (e) { return false; }
+    if (!o || typeof o.id !== 'string') return false;
+    const w = this._waiting.get(o.id);
+    if (!w || w.ackTopic !== topic) return false;
+    clearTimeout(w.timer);
+    this._waiting.delete(o.id);
+    w.resolve(o);
+    return true;
   }
 
   _safe(fn) {

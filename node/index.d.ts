@@ -38,18 +38,30 @@ export declare const STATUS: Readonly<{
 }>;
 export declare const VERSION: string;
 
+export interface CommandResult {
+  sent: boolean;
+  /** null when no answer was asked for; false when none came in time. */
+  confirmed: boolean | null;
+  /** false when the device said it couldn't. */
+  ok: boolean | null;
+  error: string | null;
+}
+
 export declare class PulseBrokerClient {
   constructor(username: string, password: string, options?: ClientOptions);
   name(): string;
   name(deviceName: string): boolean;
   reading(name: string, fn: () => number | Promise<number>, everyMs: number): ReadingRef;
-  command(name: string, handler: (value: string, topic: string) => void): CommandRef;
+  /** A handler that throws (or rejects) tells a sender that asked for a confirmation that it couldn't. */
+  command(name: string, handler: (value: string, topic: string) => void | Promise<void>): CommandRef;
   on(topic: string, handler: (value: string, topic: string) => void): boolean;
   onStatus(fn: (status: string) => void): void;
   onLog(fn: (line: string) => void): void;
   begin(): Promise<void>;
   end(): Promise<void>;
   send(nameOrTopic: string, value: number | string, options?: { retain?: boolean }): Promise<boolean>;
+  /** Sends {"value", "exp", "id"} as an automation does and waits for the device's answer on <topic>/ack. */
+  sendCommand(topic: string, value: number | string, options?: { expiresIn?: number; retain?: boolean; waitMs?: number }): Promise<CommandResult>;
   connected(): boolean;
   status(): string;
   buffered(): number;

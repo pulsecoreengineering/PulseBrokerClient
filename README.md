@@ -123,6 +123,8 @@ A device whose role is Only send can't receive commands: the broker refuses them
 
 Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the value as text, such as `ON`.
 
+**Commands that expire or want an answer.** A command can come as `{"value":"OFF","exp":1798800000,"id":"a1b2c3"}`, as a PulseBroker automation sends it when set to keep it for an offline device or to ask for a confirmation. The library skips a command whose `exp` (Unix seconds) has passed, once the board's clock is known, so a late command is never acted on. With an `id`, it answers on the same topic with `/ack` added, such as `tank1/cmd/pump/ack`: `{"id":"a1b2c3","ok":true}` after the handler runs. Call `pb.commandFailed("valve stuck")` inside the handler when the device couldn't do it, and the answer says so instead. An empty command (a kept one being cleared) runs nothing. A device set to Only listen still sends these answers; the broker allows that one message.
+
 ## Calls
 
 | Call | What it does |
@@ -132,6 +134,7 @@ Readings arrive as `{"value":72.5,"ts":1798683255}`. Command handlers get the va
 | `name("tank1")` | First part of every topic. Default: the username without `pb_`. |
 | `reading(name, fn, everyMs)` | Publishes `fn()` on a schedule. Add `.unit("%")`, `.range(0, 100)`, `.onChange(0.5)`. |
 | `command(name, handler)` | Runs `handler` for values sent to `<name>/cmd/<command>`. Add `.options("ON", "OFF")`. |
+| `commandFailed(why)` | Inside a command handler: the device couldn't do it, so a sender that asked for a confirmation gets "couldn't" and the reason. |
 | `send(name, value)` | Publishes now. A name with `/` is a full topic, such as `pump1/cmd/pump`. |
 | `on(topic, handler)` | Listens to another device's topic in the same account. |
 | `listenOnly()` | For a device whose role in the portal is Only listen. It sends nothing, not even `status` or `meta`; commands and `on()` still work. |

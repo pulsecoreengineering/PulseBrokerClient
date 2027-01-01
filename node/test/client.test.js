@@ -20,8 +20,9 @@ const PASS = 'right-password';
 async function startBroker({ role = 'pubsub' } = {}) {
   const isDevice = (client) => client && !String(client.id).startsWith('watch-');
   const broker = await Aedes.createBroker({
+    // As PulseBroker does, an only-listen device may still send a short answer on <command>/ack.
     authorizePublish: (client, packet, done) =>
-      done(role === 'sub' && isDevice(client) && packet !== client.will ? new Error('Publish denied') : null),
+      done(role === 'sub' && isDevice(client) && packet !== client.will && !(/\/cmd\/[^/]+\/ack$/.test(packet.topic) && !packet.retain) ? new Error('Publish denied') : null),
     authorizeSubscribe: (client, sub, done) => done(null, role === 'pub' && isDevice(client) ? null : sub),
     authenticate: (client, username, password, done) => {
       const ok = username === USER && password && password.toString() === PASS;
@@ -310,5 +311,113 @@ test('an only-send device logs the commands the broker refuses', async () => {
   assert.ok(logs.some((l) => l.includes('refused') && l.includes('tank1/cmd/pump')), JSON.stringify(logs));
   assert.ok(pb.connected());
   await pb.end();
+  await b.close();
+});
+
+test('commands: skipped once expired, confirmed on <topic>/ack, errors reported', async () => {
+  const b = await startBroker();
+  const w = watcher(b.url, 'tank1/cmd/#');
+  await w.ready;
+  const pb = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'tank1' });
+  const logs = [];
+  pb.onLog((l) => logs.push(l));
+  const got = [];
+  pb.command('pump', (v) => { got.push(v); });
+  pb.command('valve', async (v) => { if (v === 'OPEN') throw new Error('valve stuck'); });
+  await pb.begin();
+  const wc = mqtt.connect(b.url, { username: USER, password: PASS, clientId: 'watch-cmd' });
+  await new Promise((res) => wc.on('connect', res));
+  const now = Math.floor(Date.now() / 1000);
+  wc.publish('tank1/cmd/pump', JSON.stringify({ value: 'ON', id: 'c1' }));
+  const ack = await w.waitFor((m) => m.topic === 'tank1/cmd/pump/ack');
+  assert.deepEqual(JSON.parse(ack.text), { id: 'c1', ok: true });
+  assert.deepEqual(got, ['ON']);
+  wc.publish('tank1/cmd/pump', JSON.stringify({ value: 'OFF', exp: now - 5, id: 'c2' }));
+  const late = await w.waitFor((m) => m.topic === 'tank1/cmd/pump/ack' && m.text.includes('c2'));
+  assert.deepEqual(JSON.parse(late.text), { id: 'c2', ok: false, error: 'expired before it arrived' });
+  assert.deepEqual(got, ['ON']);
+  assert.ok(logs.some((l) => l.includes('expired')));
+  wc.publish('tank1/cmd/pump', '');
+  wc.publish('tank1/cmd/pump', JSON.stringify({ value: 'OFF', exp: now + 60 }));
+  wc.publish('tank1/cmd/valve', JSON.stringify({ value: 'OPEN', id: 'c3' }));
+  const bad = await w.waitFor((m) => m.topic === 'tank1/cmd/valve/ack');
+  assert.deepEqual(JSON.parse(bad.text), { id: 'c3', ok: false, error: 'valve stuck' });
+  assert.deepEqual(got, ['ON', 'OFF']);
+  await new Promise((res) => wc.end(true, {}, res));
+  await pb.end();
+  await w.end();
+  await b.close();
+});
+
+test('sendCommand waits for the answer; an only-listen device can give it', async () => {
+  const b = await startBroker();
+  const device = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'lamp', listenOnly: true });
+  device.command('power', (v) => { if (v === 'BAD') throw new Error('no power'); });
+  const tool = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'tool', announce: false });
+  try {
+    await device.begin();
+    await tool.begin();
+    await new Promise((r) => setTimeout(r, 200)); // the device's subscription is in place
+    const ok = await tool.sendCommand('lamp/cmd/power', 'ON', { waitMs: 3000, expiresIn: 30 });
+    assert.deepEqual(ok, { sent: true, confirmed: true, ok: true, error: null });
+    const no = await tool.sendCommand('lamp/cmd/power', 'BAD', { waitMs: 3000 });
+    assert.equal(no.confirmed, true);
+    assert.equal(no.ok, false);
+    assert.equal(no.error, 'no power');
+    const silent = await tool.sendCommand('nobody/cmd/power', 'ON', { waitMs: 400 });
+    assert.deepEqual(silent, { sent: true, confirmed: false, ok: null, error: null });
+  } finally {
+    await device.end();
+    await tool.end();
+    await b.close();
+  }
+});
+
+test('an only-listen device confirms through a broker that lets it answer only', async () => {
+  const b = await startBroker({ role: 'sub' });
+  const w = watcher(b.url, 'lamp/cmd/#');
+  await w.ready;
+  const device = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'lamp', listenOnly: true });
+  let closes = 0;
+  device.onStatus((s) => { if (s === 'waiting to retry') closes++; });
+  device.command('power', () => {});
+  await device.begin();
+  const wc = mqtt.connect(b.url, { username: USER, password: PASS, clientId: 'watch-send' });
+  await new Promise((res) => wc.on('connect', res));
+  wc.publish('lamp/cmd/power', JSON.stringify({ value: 'ON', id: 'z1' }));
+  const ack = await w.waitFor((m) => m.topic === 'lamp/cmd/power/ack');
+  assert.deepEqual(JSON.parse(ack.text), { id: 'z1', ok: true });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(closes, 0);
+  await new Promise((res) => wc.end(true, {}, res));
+  await device.end();
+  await w.end();
+  await b.close();
+});
+
+test('the CLI sends a command with --expires and --wait', async () => {
+  const b = await startBroker();
+  const device = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'pump1' });
+  device.command('pump', () => {});
+  await device.begin();
+  const w = watcher(b.url, 'pump1/cmd/pump');
+  await w.ready;
+  const r = await cli(['send', 'pump1/cmd/pump', 'OFF', '--expires', '600', '--wait', '5', '--url', b.url, '-u', USER, '-p', PASS]);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /the device confirmed it/);
+  const m = await w.waitFor((x) => x.topic === 'pump1/cmd/pump');
+  const o = JSON.parse(m.text);
+  assert.equal(o.value, 'OFF');
+  assert.ok(o.exp > Date.now() / 1000 + 500 && /^c[0-9a-f]{12}$/.test(o.id));
+  const none = await cli(['send', 'nobody/cmd/pump', 'OFF', '--wait', '1', '--url', b.url, '-u', USER, '-p', PASS]);
+  assert.equal(none.code, 1);
+  assert.match(none.stderr, /didn't confirm within 1 s/);
+  const expOnly = await cli(['send', 'pump1/cmd/pump', 'ON', '--expires', '60', '--url', b.url, '-u', USER, '-p', PASS]);
+  assert.equal(expOnly.code, 0, expOnly.stderr);
+  assert.match(expOnly.stdout, /good for 60 s/);
+  const badExp = await cli(['send', 'pump1/cmd/pump', 'ON', '--expires', '0', '-u', USER, '-p', PASS]);
+  assert.equal(badExp.code, 2);
+  await w.end();
+  await device.end();
   await b.close();
 });

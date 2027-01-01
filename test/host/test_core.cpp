@@ -577,6 +577,96 @@ static void testListenOnly() {
   CHECK(d.configErrors() == 1);
 }
 
+
+static Client* failing = 0;
+static void onValve(const char* v) {
+  lastCommand = v;
+  commandCalls++;
+  if (failing && !strcmp(v, "OPEN")) failing->commandFailed("valve \"stuck\"");
+}
+
+static void testExpiryAndConfirm() {
+  printf("commands that expire, and commands the sender wants confirmed\n");
+  FakeTransport t;
+  Client c(t, "pb_abc", "s");
+  c.name("tank1");
+  c.command("pump", onPump);
+  c.command("valve", onValve);
+  c.onLog(onLog);
+  failing = &c;
+  c.begin();
+  run(c, t, 1100);
+  t.take();
+  commandCalls = 0;
+  // A plain command asks for nothing back.
+  t.deliver("tank1/cmd/pump", "ON");
+  CHECK(commandCalls == 1);
+  CHECK(t.take().empty());
+  // An empty message (a kept command being cleared) runs nothing.
+  t.deliver("tank1/cmd/pump", "");
+  CHECK(commandCalls == 1);
+  // With an id: the handler runs, then the answer goes on <topic>/ack.
+  t.deliver("tank1/cmd/pump", "{\"value\":\"OFF\",\"id\":\"a1b2c3d4e5f6\"}");
+  CHECK(commandCalls == 2);
+  CHECK_STR(lastCommand, "OFF");
+  std::vector<Msg> out = t.take();
+  CHECK(out.size() == 1);
+  if (out.size() == 1) {
+    CHECK_STR(out[0].topic, "tank1/cmd/pump/ack");
+    CHECK_STR(out[0].payload, "{\"id\":\"a1b2c3d4e5f6\",\"ok\":true}");
+    CHECK(!out[0].retain);
+  }
+  // A handler that says it couldn't: the answer says so, with the reason made safe for JSON.
+  t.deliver("tank1/cmd/valve", "{\"value\":\"OPEN\",\"id\":\"v1\"}");
+  out = t.take();
+  CHECK(out.size() == 1 && out[0].payload == "{\"id\":\"v1\",\"ok\":false,\"error\":\"valve  stuck \"}");
+  // commandFailed() outside a handler does nothing to the next answer.
+  c.commandFailed("late");
+  t.deliver("tank1/cmd/valve", "{\"value\":\"CLOSE\",\"id\":\"v2\"}");
+  out = t.take();
+  CHECK(out.size() == 1 && out[0].payload == "{\"id\":\"v2\",\"ok\":true}");
+  // An id that isn't plain is ignored (no answer), the command still runs.
+  commandCalls = 0;
+  t.deliver("tank1/cmd/pump", "{\"value\":\"ON\",\"id\":\"a\\\"b\"}");
+  CHECK(commandCalls == 1);
+  CHECK(t.take().empty());
+  // Expiry: unknown clock, so it runs.
+  t.deliver("tank1/cmd/pump", "{\"value\":\"ON\",\"exp\":1700000000}");
+  CHECK(commandCalls == 2);
+  // Clock known: a passed "exp" is skipped (and answered as such), a future one runs.
+  t.epoch = 1798800000u;
+  logLines.clear();
+  t.deliver("tank1/cmd/pump", "{\"value\":\"ON\",\"exp\":1798799999,\"id\":\"x9\"}");
+  CHECK(commandCalls == 2);
+  out = t.take();
+  CHECK(out.size() == 1 && out[0].payload == "{\"id\":\"x9\",\"ok\":false,\"error\":\"expired before it arrived\"}");
+  CHECK(!logLines.empty() && logLines.back().find("expired") != std::string::npos);
+  t.deliver("tank1/cmd/pump", "{\"value\":\"OFF\",\"exp\":1798800060}");
+  CHECK(commandCalls == 3);
+  CHECK_STR(lastCommand, "OFF");
+  t.deliver("tank1/cmd/pump", "{\"value\":\"ON\",\"exp\":1798799999000}");  // milliseconds
+  CHECK(commandCalls == 3);
+  // Plain text is never skipped.
+  t.deliver("tank1/cmd/pump", "ON");
+  CHECK(commandCalls == 4);
+  failing = 0;
+}
+
+static void testListenOnlyConfirms() {
+  printf("listen only: still answers a command that asks to be confirmed\n");
+  FakeTransport t;
+  Client c(t, "pb_abc", "s");
+  c.name("lamp");
+  c.listenOnly();
+  c.command("pump", onPump);
+  c.begin();
+  run(c, t, 1100);
+  t.take();
+  t.deliver("lamp/cmd/pump", "{\"value\":\"ON\",\"id\":\"q1\"}");
+  std::vector<Msg> out = t.take();
+  CHECK(out.size() == 1 && out[0].topic == "lamp/cmd/pump/ack" && out[0].payload == "{\"id\":\"q1\",\"ok\":true}");
+}
+
 static void testRollover() {
   printf("millis() rollover at 49.7 days\n");
   FakeTransport t;
@@ -619,6 +709,8 @@ int main() {
   testReconnectAfterDrop();
   testEarlyDrop();
   testListenOnly();
+  testExpiryAndConfirm();
+  testListenOnlyConfirms();
   testRollover();
   testMetaTooLarge();
   printf("%d checks, %d failed\n", checks, failures);
