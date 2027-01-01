@@ -81,6 +81,7 @@ class PulseBrokerClient {
     this._bufferSize = Math.max(1, options.bufferSize || 64);
     this._readings = [];
     this._commands = [];
+    this._events = [];
     this._listens = [];
     this._buffer = [];
     this._dropped = 0;
@@ -144,6 +145,22 @@ class PulseBrokerClient {
     }
     const ref = { options: (...opts) => { c.options = opts.filter((o) => validLevel(String(o), 40)).map(String); return ref; } };
     return ref;
+  }
+
+  /**
+   * Something the device sends now and then, not on a schedule, such as a door:
+   * event('door', 'open', 'closed'). Declaring it puts it in the device's
+   * description, so the portal offers it and its values in automations before it
+   * has ever happened. Send it with send('door', 'open').
+   */
+  event(eventName, ...values) {
+    if (this._listenOnly) return this._configError("a listen-only device can't send events");
+    if (!validLevel(eventName, ITEM_LEN) || ['cmd', 'status', 'meta'].includes(eventName) || this._readings.some((r) => r.name === eventName)) {
+      return this._configError('event name not allowed');
+    }
+    if (this._events.some((e) => e.name === eventName)) return this._configError('event name used twice');
+    this._events.push({ name: eventName, values: values.map(String).filter((v) => validLevel(v, 40)) });
+    return true;
   }
 
   /** Listens to a full topic in the same account, e.g. on('tank1/level', fn). '+' and '#' work here. */
@@ -288,6 +305,7 @@ class PulseBrokerClient {
       m.readings.push(e);
     }
     for (const c of this._commands) m.commands.push(c.options.length ? { name: c.name, options: c.options } : { name: c.name });
+    m.events = this._events.map((e) => (e.values.length ? { name: e.name, values: e.values } : { name: e.name }));
     return JSON.stringify(m);
   }
 

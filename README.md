@@ -106,9 +106,10 @@ The Node.js package, `pulsebroker-client`, has the same calls for your own code,
 ```sh
 npx pulsebroker-client send tank1/level 72 --user pb_xxxxxxxxxxxxxxxx --password 'device-password'
 npx pulsebroker-client listen 'tank1/#' --user pb_xxxxxxxxxxxxxxxx --password 'device-password'
+npx pulsebroker-client simulate --name tank1 --reading level=0:100:% --command pump=ON,OFF --user pb_xxxxxxxxxxxxxxxx --password 'device-password'
 ```
 
-See [node/README.md](node/README.md). Any MQTT client, Mosquitto's included, works with PulseBroker too.
+`simulate` acts as a device with made-up readings, so automations can be built before the hardware arrives. The package also has examples for a Raspberry Pi gateway to Modbus or serial gear, a script that checks devices answer their commands, and a company's own app that listens and reacts. See [node/README.md](node/README.md). Any MQTT client, Mosquitto's included, works with PulseBroker too.
 
 ## What it does for you
 

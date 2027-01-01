@@ -54,6 +54,8 @@ export declare class PulseBrokerClient {
   reading(name: string, fn: () => number | Promise<number>, everyMs: number): ReadingRef;
   /** A handler that throws (or rejects) tells a sender that asked for a confirmation that it couldn't. */
   command(name: string, handler: (value: string, topic: string) => void | Promise<void>): CommandRef;
+  /** Declares an event and its values, e.g. event('door', 'open', 'closed'); send it with send('door', 'open'). */
+  event(name: string, ...values: string[]): boolean;
   on(topic: string, handler: (value: string, topic: string) => void): boolean;
   onStatus(fn: (status: string) => void): void;
   onLog(fn: (line: string) => void): void;

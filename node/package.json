@@ -1,9 +1,16 @@
 {
   "name": "pulsebroker-client",
-  "version": "0.1.1",
-  "description": "Connect to PulseBroker from Node.js: readings, commands, reconnect and offline buffering, plus a command to send and listen from a computer.",
+  "version": "0.2.0",
+  "description": "Connect to PulseBroker from Node.js: readings, commands, reconnect and offline buffering, plus a command to send, listen and simulate a device from a computer.",
   "main": "index.js",
   "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bin": {
     "pulsebroker-client": "bin/cli.js"
   },
@@ -11,6 +18,7 @@
     "index.js",
     "index.d.ts",
     "bin/",
+    "examples/",
     "README.md",
     "LICENSE"
   ],

@@ -4,6 +4,7 @@
 //
 //   npx pulsebroker-client send tank1/level 72 --user pb_xxx --password ...
 //   npx pulsebroker-client listen 'tank1/#' --user pb_xxx --password ...
+//   npx pulsebroker-client simulate --name tank1 --reading level=0:100:% --user pb_xxx --password ...
 //
 // Copyright (c) 2026 PulseCore Engineering. MIT licence, see LICENSE.
 
@@ -14,6 +15,7 @@ const HELP = `pulsebroker-client ${VERSION} - talk to PulseBroker from a compute
 Usage:
   pulsebroker-client send <topic> <value> --user <username> --password <password>
   pulsebroker-client listen <topic> [<topic>...] --user <username> --password <password>
+  pulsebroker-client simulate [--reading ...] [--command ...] [--event ...] --user <username> --password <password>
 
   send     Sends one value. A number goes as {"value":72,"ts":...}, like a device's
            reading; anything else goes as plain text. --field level sends
@@ -22,6 +24,10 @@ Usage:
            (a device on PulseBrokerClient does so by itself).
   listen   Prints every message on the topics until you press Ctrl+C.
            + matches one level and # everything below, as in tank1/#.
+  simulate Acts as a device until you press Ctrl+C: sends made-up readings that
+           drift inside their range, answers its commands, and now and then sends
+           an event. Build and test automations before the hardware arrives.
+           With nothing given it sends level, 0 to 100 %, every 5 s.
 
 Options:
   -u, --user <username>      the device username from the portal (pb_...)
@@ -36,6 +42,17 @@ Options:
                              that connects later never gets a stale command
       --wait [<seconds>]     (send) wait for the device to confirm, 10 s unless
                              given; the login needs to be allowed to listen
+      --name <name>          (simulate) the device name, first part of its
+                             topics; default: the username without pb_
+      --reading <spec>       (simulate) name=min:max or name=min:max:unit, such
+                             as level=0:100:% or temp=20:35:C; give it again for more
+      --every <seconds>      (simulate) how often readings go, 5 unless given
+      --command <spec>       (simulate) a command it answers: pump, or
+                             pump=ON,OFF to refuse anything else
+      --event <spec>         (simulate) an event it sends now and then, with
+                             its values: door=open,closed
+      --event-every <s>      (simulate) about how often an event goes, 30 unless given
+      --duration <seconds>   (simulate) stop by itself after this long
   -h, --help                 this help
   -v, --version              the version
 
@@ -45,10 +62,11 @@ Examples:
   pulsebroker-client send pump1/cmd/pump OFF -u pb_your-device -p 'your-password'
   pulsebroker-client send pump1/cmd/pump OFF --retain --expires 600 --wait -u pb_your-device -p 'your-password'
   pulsebroker-client listen 'tank1/#' -u pb_your-device -p 'your-password'
+  pulsebroker-client simulate --name tank1 --reading level=0:100:% --reading temp=20:35:C --command pump=ON,OFF --event door=open,closed -u pb_your-device -p 'your-password'
 `;
 
 function parse(argv) {
-  const out = { _: [], retain: false };
+  const out = { _: [], retain: false, readings: [], commands: [], events: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => {
@@ -65,6 +83,13 @@ function parse(argv) {
     else if (a === '--retain') out.retain = true;
     else if (a === '--field') out.field = next();
     else if (a === '--expires') out.expires = Number(next());
+    else if (a === '--name') out.name = next();
+    else if (a === '--reading') out.readings.push(next());
+    else if (a === '--command') out.commands.push(next());
+    else if (a === '--event') out.events.push(next());
+    else if (a === '--every') out.every = Number(next());
+    else if (a === '--event-every') out.eventEvery = Number(next());
+    else if (a === '--duration') out.duration = Number(next());
     else if (a === '--wait') {
       // --wait, or --wait 30
       out.wait = 10;
@@ -91,12 +116,14 @@ async function main() {
   if (args.version) return void process.stdout.write(`${VERSION}\n`);
   const [cmd, ...rest] = args._;
   if (args.help || !cmd) return void process.stdout.write(HELP);
-  if (cmd !== 'send' && cmd !== 'listen') return fail(`unknown command ${cmd}`);
+  if (cmd !== 'send' && cmd !== 'listen' && cmd !== 'simulate') return fail(`unknown command ${cmd}`);
 
   const user = args.user || process.env.PULSEBROKER_USER;
   const password = args.password || process.env.PULSEBROKER_PASSWORD;
   if (!user || !password) return fail('Give the device username and password: --user pb_... --password ...');
   if (args.port !== undefined && !(args.port > 0 && args.port < 65536)) return fail('--port must be a port number');
+
+  if (cmd === 'simulate') return simulate(args, user, password);
 
   // A computer is not a device: no online/offline status or self-description from the CLI.
   const pb = new PulseBrokerClient(user, password, { host: args.host, port: args.port, url: args.url, announce: false });
@@ -166,6 +193,107 @@ async function main() {
     await pb.end();
     process.exit(0);
   });
+}
+
+const NAME_RE = /^[A-Za-z0-9_.-]{1,23}$/;
+const stamp = () => new Date().toLocaleTimeString();
+
+/** level=0:100:% -> { name, min, max, unit } */
+function parseReading(spec) {
+  const m = /^([^=]+)=(-?\d+(?:\.\d+)?):(-?\d+(?:\.\d+)?)(?::(.{1,7}))?$/.exec(spec);
+  if (!m || !NAME_RE.test(m[1])) return null;
+  const r = { name: m[1], min: Number(m[2]), max: Number(m[3]), unit: m[4] || '' };
+  return r.min < r.max ? r : null;
+}
+
+/** pump=ON,OFF -> { name, values } (values may be empty) */
+function parseNamed(spec) {
+  const [name, list] = spec.split('=', 2);
+  if (!NAME_RE.test(name || '')) return null;
+  const values = list === undefined ? [] : list.split(',').map((v) => v.trim()).filter(Boolean);
+  if (list !== undefined && (!values.length || values.some((v) => !/^[A-Za-z0-9_.-]{1,40}$/.test(v)))) return null;
+  return { name, values };
+}
+
+/** A made-up reading that drifts inside its range, one tenth of the range per step at most. */
+function drifter({ min, max }) {
+  const span = max - min;
+  let v = min + span * (0.25 + Math.random() * 0.5);
+  return () => {
+    v += (Math.random() - 0.5) * span * 0.1;
+    v = Math.min(max, Math.max(min, v));
+    return Math.round(v * 10) / 10;
+  };
+}
+
+async function simulate(args, user, password) {
+  const readings = (args.readings.length ? args.readings : ['level=0:100:%']).map((spec) => [spec, parseReading(spec)]);
+  for (const [spec, r] of readings) if (!r) return fail(`--reading ${spec}: give name=min:max or name=min:max:unit, such as level=0:100:%`);
+  const commands = args.commands.map((spec) => [spec, parseNamed(spec)]);
+  for (const [spec, c] of commands) if (!c) return fail(`--command ${spec}: give a name, or name=ON,OFF`);
+  const events = args.events.map((spec) => [spec, parseNamed(spec)]);
+  for (const [spec, e] of events) if (!e || !e.values.length) return fail(`--event ${spec}: give name=value,value, such as door=open,closed`);
+  const every = args.every === undefined ? 5 : args.every;
+  if (!(every >= 1 && every <= 86400)) return fail('--every takes seconds, 1 or more');
+  const eventEvery = args.eventEvery === undefined ? 30 : args.eventEvery;
+  if (!(eventEvery >= 1 && eventEvery <= 86400)) return fail('--event-every takes seconds, 1 or more');
+  if (args.duration !== undefined && !(args.duration > 0)) return fail('--duration takes seconds');
+  if (args.name !== undefined && !NAME_RE.test(args.name)) return fail('--name takes a simple name, such as tank1');
+
+  const pb = new PulseBrokerClient(user, password, { host: args.host, port: args.port, url: args.url, name: args.name });
+  const name = pb.name();
+  for (const [, r] of readings) {
+    const next = drifter(r);
+    const ref = pb.reading(r.name, () => {
+      const v = next();
+      process.stdout.write(`${stamp()}  ${name}/${r.name}  ${v}${r.unit ? ` ${r.unit}` : ''}\n`);
+      return v;
+    }, every * 1000);
+    if (r.unit) ref.unit(r.unit);
+    ref.range(r.min, r.max);
+  }
+  for (const [, c] of commands) {
+    pb.command(c.name, (value) => {
+      const okValue = !c.values.length || c.values.includes(value);
+      process.stdout.write(`${stamp()}  ${name}/cmd/${c.name}  ${value}${okValue ? '' : '  (refused)'}\n`);
+      if (!okValue) throw new Error(`${c.name} takes ${c.values.join(' or ')}`);
+    }).options(...c.values);
+  }
+  for (const [, e] of events) pb.event(e.name, ...e.values);
+  if (pb.configErrors()) return fail('Those names clash; give each reading, command and event its own name.');
+  if (readings.length / every > 5) process.stderr.write('Note: that is more than 5 readings a second, the Free plan\'s limit; some will queue.\n');
+
+  let refused = false;
+  pb.onStatus((s) => {
+    if (s.startsWith('login refused')) refused = true;
+    else if (s === 'waiting to retry') process.stderr.write('Connection lost; trying again.\n');
+  });
+  pb.onLog((line) => { if (/closed the connection|refused to let|handler failed/.test(line)) process.stderr.write(`${line}\n`); });
+  const online = await connectOrGiveUp(pb, () => refused);
+  if (!online) process.exit(1);
+  const parts = [`readings ${readings.map(([, r]) => r.name).join(', ')} every ${every} s`];
+  if (commands.length) parts.push(`commands ${commands.map(([, c]) => c.name).join(', ')}`);
+  if (events.length) parts.push(`events ${events.map(([, e]) => e.name).join(', ')}`);
+  process.stderr.write(`Simulating ${name}: ${parts.join('; ')}. Press Ctrl+C to stop.\n`);
+
+  let eventTimer = null;
+  if (events.length) {
+    const fire = () => {
+      const [, e] = events[Math.floor(Math.random() * events.length)];
+      const value = e.values[Math.floor(Math.random() * e.values.length)];
+      pb.send(e.name, value).then((ok) => process.stdout.write(`${stamp()}  ${name}/${e.name}  ${value}${ok ? '' : '  (not sent)'}\n`));
+      // About every eventEvery seconds, not like clockwork.
+      eventTimer = setTimeout(fire, eventEvery * 1000 * (0.5 + Math.random()));
+    };
+    eventTimer = setTimeout(fire, eventEvery * 1000 * (0.5 + Math.random()));
+  }
+  const stop = async () => {
+    clearTimeout(eventTimer);
+    await pb.end();
+    process.exit(0);
+  };
+  process.on('SIGINT', stop);
+  if (args.duration) setTimeout(stop, args.duration * 1000);
 }
 
 /** Waits up to 20 s for the first connection, and stops early on a refused login. */
