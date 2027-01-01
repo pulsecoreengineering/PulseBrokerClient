@@ -109,6 +109,7 @@ test('a device connects, announces itself, sends readings and gets commands', as
   const pb = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'tank1' });
   pb.reading('level', () => level, 200).unit('%').range(0, 100);
   pb.command('pump', (v) => commands.push(v)).options('ON', 'OFF');
+  pb.event('door', 'open', 'closed');
   await pb.begin();
   try {
     assert.equal(pb.status(), 'online');
@@ -118,6 +119,7 @@ test('a device connects, announces itself, sends readings and gets commands', as
       lib: 'PulseBrokerClient', v: require('../package.json').version,
       readings: [{ name: 'level', every: 200, unit: '%', min: 0, max: 100 }],
       commands: [{ name: 'pump', options: ['ON', 'OFF'] }],
+      events: [{ name: 'door', values: ['open', 'closed'] }],
     });
     const r = await w.waitFor((m) => m.topic === 'tank1/level');
     const body = JSON.parse(r.text);
@@ -420,4 +422,121 @@ test('the CLI sends a command with --expires and --wait', async () => {
   await w.end();
   await device.end();
   await b.close();
+});
+
+test('simulate acts as a device: drifting readings, answered commands, events', async () => {
+  const b = await startBroker();
+  const { spawn } = require('node:child_process');
+  const w = watcher(b.url, 'sim1/#');
+  await w.ready;
+  const p = spawn(process.execPath, [CLI, 'simulate', '--name', 'sim1', '--reading', 'level=0:100:%', '--reading', 'temp=20:35:C',
+    '--every', '1', '--command', 'pump=ON,OFF', '--event', 'door=open,closed', '--event-every', '1', '--duration', '8',
+    '--url', b.url, '-u', USER, '-p', PASS]);
+  let out = '';
+  let err = '';
+  p.stdout.on('data', (d) => { out += d; });
+  p.stderr.on('data', (d) => { err += d; });
+  const exited = new Promise((res) => p.on('exit', res));
+  try {
+    const meta = JSON.parse((await w.waitFor((m) => m.topic === 'sim1/meta')).text);
+    assert.deepEqual(meta.readings.map((r) => [r.name, r.min, r.max, r.unit]), [['level', 0, 100, '%'], ['temp', 20, 35, 'C']]);
+    assert.deepEqual(meta.commands, [{ name: 'pump', options: ['ON', 'OFF'] }]);
+    assert.deepEqual(meta.events, [{ name: 'door', values: ['open', 'closed'] }]);
+    await w.waitFor((m) => m.topic === 'sim1/status' && m.text === 'online');
+    const t = await w.waitFor((m) => m.topic === 'sim1/temp');
+    const tv = JSON.parse(t.text).value;
+    assert.ok(tv >= 20 && tv <= 35, `temp ${tv} inside its range`);
+    const ev = await w.waitFor((m) => m.topic === 'sim1/door');
+    assert.ok(['open', 'closed'].includes(ev.text));
+
+    // A command it accepts is confirmed; one outside its values is refused with the reason.
+    const app = new PulseBrokerClient(USER, PASS, { url: b.url, announce: false });
+    await app.begin();
+    const ok = await app.sendCommand('sim1/cmd/pump', 'ON', { waitMs: 3000 });
+    assert.deepEqual([ok.confirmed, ok.ok], [true, true]);
+    const no = await app.sendCommand('sim1/cmd/pump', 'PURPLE', { waitMs: 3000 });
+    assert.deepEqual([no.confirmed, no.ok, no.error], [true, false, 'pump takes ON or OFF']);
+    await app.end();
+
+    assert.equal(await exited, 0, err);
+    assert.match(err, /Simulating sim1: readings level, temp every 1 s; commands pump; events door/);
+    assert.match(out, /sim1\/cmd\/pump  ON/);
+    assert.match(out, /sim1\/cmd\/pump  PURPLE  \(refused\)/);
+    await w.waitFor((m) => m.topic === 'sim1/status' && m.text === 'offline');
+  } finally {
+    p.kill('SIGINT');
+    await w.end();
+    await b.close();
+  }
+
+  const bad = await cli(['simulate', '--reading', 'level=100:0', '-u', USER, '-p', PASS]);
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /--reading level=100:0/);
+});
+
+test('examples: check-device exits 0 when confirmed, 1 when not', async () => {
+  const b = await startBroker();
+  const pump = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'pump1' });
+  pump.command('pump', (v) => { if (v !== 'ON' && v !== 'OFF') throw new Error('pump takes ON or OFF'); });
+  await pump.begin();
+  const run = (args) => new Promise((resolve) => {
+    execFile(process.execPath, [path.join(__dirname, '..', 'examples', 'check-device.js'), ...args],
+      { env: { ...process.env, PULSEBROKER_URL: b.url, PULSEBROKER_USER: USER, PULSEBROKER_PASSWORD: PASS, WAIT_SECONDS: '2' }, timeout: 30000 },
+      (err, stdout, stderr) => resolve({ code: err ? err.code : 0, stdout, stderr }));
+  });
+  try {
+    const ok = await run(['pump1/cmd/pump', 'OFF']);
+    assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+    assert.match(ok.stdout, /OK\s+confirmed\s+pump1\/cmd\/pump OFF/);
+    const bad = await run(['pump1/cmd/pump', 'PURPLE', 'pump9/cmd/pump', 'ON']);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stdout, /couldn't: pump takes ON or OFF/);
+    assert.match(bad.stdout, /no answer within 2 s\s+pump9\/cmd\/pump ON/);
+    assert.match(bad.stdout, /2 of 2 failed/);
+    const usage = await run([]);
+    assert.equal(usage.code, 2);
+  } finally {
+    await pump.end();
+    await b.close();
+  }
+});
+
+test('examples: backend-bridge keeps the latest, reacts to a high level, and takes commands over HTTP', async () => {
+  const b = await startBroker();
+  const { spawn } = require('node:child_process');
+  const port = await new Promise((res) => {
+    const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); });
+  });
+  const pumpCmds = [];
+  const pump = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'pump1' });
+  pump.command('pump', (v) => { pumpCmds.push(v); });
+  await pump.begin();
+  const bridge = spawn(process.execPath, [path.join(__dirname, '..', 'examples', 'backend-bridge.js')],
+    { env: { ...process.env, PULSEBROKER_URL: b.url, PULSEBROKER_USER: USER, PULSEBROKER_PASSWORD: PASS, PORT: String(port) } });
+  let out = '';
+  bridge.stdout.on('data', (d) => { out += d; });
+  bridge.stderr.on('data', (d) => { out += d; });
+  const until = async (pred, ms = 8000) => {
+    const end = Date.now() + ms;
+    while (!pred() && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(pred(), out);
+  };
+  const tank = new PulseBrokerClient(USER, PASS, { url: b.url, name: 'tank1', announce: false });
+  try {
+    await until(() => /HTTP on port/.test(out));
+    await tank.begin();
+    await tank.send('level', 95);
+    await until(() => /tank1 at 95: sent OFF to pump1\/cmd\/pump, confirmed/.test(out));
+    assert.deepEqual(pumpCmds, ['OFF']);
+    const latest = await (await fetch(`http://127.0.0.1:${port}/latest`)).json();
+    assert.equal(latest['tank1/level'].value, '95');
+    const r = await (await fetch(`http://127.0.0.1:${port}/command`, { method: 'POST', body: JSON.stringify({ topic: 'pump1/cmd/pump', value: 'ON' }) })).json();
+    assert.deepEqual([r.sent, r.confirmed, r.ok], [true, true, true]);
+    assert.deepEqual(pumpCmds, ['OFF', 'ON']);
+  } finally {
+    bridge.kill('SIGINT');
+    await tank.end();
+    await pump.end();
+    await b.close();
+  }
 });
