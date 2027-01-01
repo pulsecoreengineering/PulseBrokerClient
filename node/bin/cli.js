@@ -40,11 +40,11 @@ Options:
   -v, --version              the version
 
 Examples:
-  pulsebroker-client send tank1/level 72 -u pb_5111cbd162612de0 -p 'device-password'
-  pulsebroker-client send tank/level 72 --field level -u pb_5111cbd162612de0 -p 'device-password'
-  pulsebroker-client send pump1/cmd/pump OFF -u pb_5111cbd162612de0 -p 'device-password'
-  pulsebroker-client send pump1/cmd/pump OFF --retain --expires 600 --wait -u pb_5111cbd162612de0 -p 'device-password'
-  pulsebroker-client listen 'tank1/#' -u pb_5111cbd162612de0 -p 'device-password'
+  pulsebroker-client send tank1/level 72 -u pb_your-device -p 'your-password'
+  pulsebroker-client send tank/level 72 --field level -u pb_your-device -p 'your-password'
+  pulsebroker-client send pump1/cmd/pump OFF -u pb_your-device -p 'your-password'
+  pulsebroker-client send pump1/cmd/pump OFF --retain --expires 600 --wait -u pb_your-device -p 'your-password'
+  pulsebroker-client listen 'tank1/#' -u pb_your-device -p 'your-password'
 `;
 
 function parse(argv) {

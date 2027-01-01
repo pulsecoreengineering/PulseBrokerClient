@@ -138,8 +138,8 @@ static void run(C& c, FakeTransport& t, uint32_t ms, uint32_t step = 100) {
 static void testNamesAndTopics() {
   printf("names and topics\n");
   FakeTransport t;
-  Client c(t, "pb_5111cbd162612de0", "secret");
-  CHECK_STR(c.name(), "5111cbd162612de0");
+  Client c(t, "pb_0123456789abcdef", "secret");
+  CHECK_STR(c.name(), "0123456789abcdef");
   CHECK(c.name("tank1"));
   CHECK(!c.name("tank/1"));
   CHECK(!c.name("t+1"));
