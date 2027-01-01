@@ -260,6 +260,52 @@ inline const char* extractValue(char* buf) {
   return start;
 }
 
+static const uint8_t ID_LEN = 33;  // a command's id, as the broker sends it (letters, digits, - and _)
+
+/** Where the value of "key" starts in a small JSON object (key given with its quotes), or 0. */
+inline const char* jsonField(const char* json, const char* key) {
+  const char* k = strstr(json, key);
+  if (!k) return 0;
+  k += strlen(key);
+  while (*k == ' ') k++;
+  if (*k != ':') return 0;
+  k++;
+  while (*k == ' ') k++;
+  return k;
+}
+
+/** "exp" as Unix seconds (milliseconds are understood too), or false when there is none. */
+inline bool jsonExpiry(const char* json, uint32_t* out) {
+  const char* p = jsonField(json, "\"exp\"");
+  if (!p || *p < '0' || *p > '9') return false;
+  uint64_t v = 0;
+  for (uint8_t n = 0; *p >= '0' && *p <= '9'; p++, n++) {
+    if (n >= 15) return false;
+    v = v * 10u + (uint64_t)(*p - '0');
+  }
+  if (v >= 1000000000000ull) v /= 1000u;
+  if (v > 0xFFFFFFFFull) return false;
+  *out = (uint32_t)v;
+  return true;
+}
+
+/** "id" copied into out when it's plain (letters, digits, - and _, shorter than ID_LEN). */
+inline bool jsonId(const char* json, char* out) {
+  const char* p = jsonField(json, "\"id\"");
+  if (!p || *p != '"') return false;
+  p++;
+  uint8_t n = 0;
+  for (; *p && *p != '"'; p++) {
+    char ch = *p;
+    bool plain = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+    if (!plain || n + 1 >= ID_LEN) return false;
+    out[n++] = ch;
+  }
+  if (*p != '"' || !n) return false;
+  out[n] = '\0';
+  return true;
+}
+
 
 // ---------------------------------------------------------------------------
 
@@ -381,7 +427,10 @@ class BasicClient {
         lastRefillMs_(0),
         statusFn_(0),
         logFn_(0),
-        configErrors_(0) {
+        configErrors_(0),
+        inCommand_(false),
+        failed_(false) {
+    failWhy_[0] = '\0';
     // Default device name: the username without its "pb_" start.
     const char* n = username ? username : "";
     if (n[0] == 'p' && n[1] == 'b' && n[2] == '_') n += 3;
@@ -441,6 +490,22 @@ class BasicClient {
     r.fn = fn;
     r.everyMs = everyMs < 100 ? 100 : everyMs;
     return ReadingRef(&r);
+  }
+
+  /**
+   * Call inside a command handler when the device couldn't do it. If the
+   * sender asked for a confirmation, it gets "couldn't" with this reason
+   * instead of "done", and the portal shows it as a problem.
+   */
+  void commandFailed(const char* why) {
+    if (!inCommand_) return;
+    failed_ = true;
+    uint8_t n = 0;
+    for (; why && *why && (size_t)n + 1 < sizeof(failWhy_); why++) {
+      char ch = *why;
+      failWhy_[n++] = (ch == '"' || ch == '\\' || (unsigned char)ch < 0x20) ? ' ' : ch;
+    }
+    failWhy_[n] = '\0';
   }
 
   CommandRef command(const char* commandName, CommandFn handler) {
@@ -837,7 +902,7 @@ class BasicClient {
     if (!strncmp(topic, name_, nameLen) && !strncmp(topic + nameLen, "/cmd/", 5)) {
       int i = findCommand(topic + nameLen + 5);
       if (i >= 0) {
-        commands_[i].fn(extractValue(buf));
+        runCommand(i, topic, buf);
         return;
       }
     }
@@ -847,6 +912,61 @@ class BasicClient {
         return;
       }
     }
+  }
+
+  /**
+   * A command as a portal automation or the Node tool sends it: plain text, or
+   * {"value": .., "exp": .., "id": ..}. One whose "exp" has passed is skipped
+   * (the clock must be known); one with an "id" is answered on <topic>/ack.
+   */
+  void runCommand(int i, const char* topic, char* buf) {
+    if (!buf[0]) return;  // an empty message only clears a kept command
+    const char* p = buf;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    char id[ID_LEN];
+    bool hasId = false;
+    if (*p == '{') {
+      hasId = jsonId(p, id);
+      uint32_t exp = 0;
+      uint32_t now = t_.epochNow();
+      if (jsonExpiry(p, &exp) && now && exp < now) {
+        log("skipped a command that expired before it arrived");
+        if (hasId) confirm(topic, id, "expired before it arrived");
+        return;
+      }
+    }
+    inCommand_ = true;
+    failed_ = false;
+    failWhy_[0] = '\0';
+    commands_[i].fn(extractValue(buf));
+    inCommand_ = false;
+    if (hasId) confirm(topic, id, failed_ ? (failWhy_[0] ? failWhy_ : "failed") : 0);
+  }
+
+  /** {"id":"..","ok":true} on <command topic>/ack; a listen-only device may send this too. */
+  void confirm(const char* topic, const char* id, const char* why) {
+    char ack[TOPIC_LEN + 4];
+    size_t n = strlen(topic);
+    if (n + 4 >= sizeof(ack)) return;
+    memcpy(ack, topic, n);
+    memcpy(ack + n, "/ack", 5);
+    char body[ID_LEN + sizeof(failWhy_) + 40];
+    size_t w = 0;
+    w = append(body, sizeof(body), w, "{\"id\":\"");
+    w = append(body, sizeof(body), w, id);
+    w = append(body, sizeof(body), w, why ? "\",\"ok\":false,\"error\":\"" : "\",\"ok\":true}");
+    if (why) {
+      w = append(body, sizeof(body), w, why);
+      w = append(body, sizeof(body), w, "\"}");
+    }
+    if (!t_.publish(ack, body, false)) log("could not send the confirmation");
+    takeToken();
+  }
+
+  static size_t append(char* out, size_t cap, size_t at, const char* text) {
+    while (*text && at + 1 < cap) out[at++] = *text++;
+    out[at] = '\0';
+    return at;
   }
 
   Transport& t_;
@@ -884,6 +1004,9 @@ class BasicClient {
   StatusFn statusFn_;
   LogFn logFn_;
   uint8_t configErrors_;
+  bool inCommand_;
+  bool failed_;
+  char failWhy_[48];
 };
 
 }  // namespace pbc

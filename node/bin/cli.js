@@ -18,6 +18,8 @@ Usage:
   send     Sends one value. A number goes as {"value":72,"ts":...}, like a device's
            reading; anything else goes as plain text. --field level sends
            {"level":72} instead, for devices that use their own field name.
+           --wait sends it as a command and waits for the device to confirm it
+           (a device on PulseBrokerClient does so by itself).
   listen   Prints every message on the topics until you press Ctrl+C.
            + matches one level and # everything below, as in tank1/#.
 
@@ -29,6 +31,11 @@ Options:
       --url <url>            another broker, such as mqtt://localhost:1883
       --field <name>         (send) put the value in this JSON field, e.g. level
       --retain               (send) the broker keeps the value for new listeners
+      --expires <seconds>    (send) the device skips it after this long; with
+                             --retain the broker forgets it then too, so a device
+                             that connects later never gets a stale command
+      --wait [<seconds>]     (send) wait for the device to confirm, 10 s unless
+                             given; the login needs to be allowed to listen
   -h, --help                 this help
   -v, --version              the version
 
@@ -36,6 +43,7 @@ Examples:
   pulsebroker-client send tank1/level 72 -u pb_5111cbd162612de0 -p 'device-password'
   pulsebroker-client send tank/level 72 --field level -u pb_5111cbd162612de0 -p 'device-password'
   pulsebroker-client send pump1/cmd/pump OFF -u pb_5111cbd162612de0 -p 'device-password'
+  pulsebroker-client send pump1/cmd/pump OFF --retain --expires 600 --wait -u pb_5111cbd162612de0 -p 'device-password'
   pulsebroker-client listen 'tank1/#' -u pb_5111cbd162612de0 -p 'device-password'
 `;
 
@@ -56,6 +64,12 @@ function parse(argv) {
     else if (a === '--url') out.url = next();
     else if (a === '--retain') out.retain = true;
     else if (a === '--field') out.field = next();
+    else if (a === '--expires') out.expires = Number(next());
+    else if (a === '--wait') {
+      // --wait, or --wait 30
+      out.wait = 10;
+      if (i + 1 < argv.length && /^\d+(\.\d+)?$/.test(argv[i + 1])) out.wait = Number(argv[++i]);
+    }
     else if (a.startsWith('-') && a !== '-') throw new Error(`unknown option ${a}`);
     else out._.push(a);
   }
@@ -98,8 +112,31 @@ async function main() {
       if (!/^[A-Za-z0-9_.-]{1,40}$/.test(args.field)) return fail('--field takes a simple name, such as level');
       value = JSON.stringify({ [args.field]: value });   // {"level":72}: a text message, sent as it is
     }
+    if (args.expires !== undefined && !(args.expires > 0 && args.expires <= 7 * 86400)) return fail('--expires takes seconds, up to 7 days (604800)');
+    if (args.wait !== undefined && !(args.wait > 0 && args.wait <= 600)) return fail('--wait takes seconds, up to 600');
     const online = await connectOrGiveUp(pb, () => refused);
     if (!online) process.exit(1);
+    if (args.expires !== undefined || args.wait !== undefined) {
+      if (args.wait) process.stderr.write(`Waiting up to ${args.wait} s for the device to confirm...\n`);
+      const r = await pb.sendCommand(topic, value, { retain: args.retain, expiresIn: args.expires || 0, waitMs: (args.wait || 0) * 1000 });
+      await pb.end();
+      if (!r.sent) {
+        process.stderr.write(`Could not send to ${topic}.\n`);
+        process.exit(1);
+      }
+      const shown = typeof value === 'number' || args.field !== undefined ? value : JSON.stringify(value);
+      if (r.confirmed === null) return void process.stdout.write(`Sent ${shown} to ${topic}${args.expires ? `, good for ${args.expires} s` : ''}\n`);
+      if (!r.confirmed) {
+        process.stderr.write(`Sent ${shown} to ${topic}, but the device didn't confirm within ${args.wait} s.\n`);
+        process.exit(1);
+      }
+      if (!r.ok) {
+        process.stderr.write(`Sent ${shown} to ${topic}; the device said it couldn't: ${r.error}\n`);
+        process.exit(1);
+      }
+      process.stdout.write(`Sent ${shown} to ${topic}; the device confirmed it.\n`);
+      return;
+    }
     const ok = await pb.send(topic, value, { retain: args.retain });
     await pb.end();
     if (!ok) {
